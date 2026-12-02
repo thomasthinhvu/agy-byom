@@ -115,7 +115,7 @@ git clone https://github.com/minhdevtry/agy-byom.git; cd agy-byom
 
 1. Mở panel **BYOM Studio** trong Antigravity.
 2. Vào tab **Connect** và chọn nguồn muốn thêm:
-   - **Add API provider:** chọn preset có sẵn (OpenAI, OpenAI Responses, Anthropic, OpenRouter, DeepSeek, Groq, Together, Fireworks, Google AI Studio, Qwen, Z.ai/GLM, Kimi, Ollama, LM Studio), nhập Base URL và API key, rồi bấm **Fetch models** và **Test** / **Test tools**.
+   - **Add API provider:** chọn preset có sẵn (OpenAI, OpenAI Responses, Anthropic, OpenRouter, DeepSeek, Groq, Together, Fireworks, Google AI Studio, Meta AI / Muse, Qwen, Z.ai/GLM, Kimi, Ollama, LM Studio), nhập Base URL và API key, rồi bấm **Fetch models** và **Test** / **Test tools**.
    - **Detect local:** tự quét Ollama, LM Studio, vLLM hoặc llama.cpp đang chạy trên máy.
    - **ChatGPT Sign-in:** bấm **+ Add account** (hoặc **Import `~/.codex`**) rồi bấm **Fetch & add models**. Có thể thêm nhiều tài khoản để tự xoay vòng.
 3. Bấm **Save & Apply**. Chỉ cần khởi động lại Antigravity khi giao diện báo file cấu hình trên đĩa vừa thay đổi.
@@ -142,7 +142,7 @@ agy-byom chatgpt models --add --sync
 agy-byom doctor --json
 ```
 
-Các giá trị `--preset` hỗ trợ sẵn: `anthropic`, `openai`, `openai-responses`, `openrouter`, `deepseek`, `groq`, `together`, `fireworks`, `gemini`, `qwen`, `zai`, `kimi`, `ollama`, `lmstudio`, `chatgpt`.
+Các giá trị `--preset` hỗ trợ sẵn: `anthropic`, `openai`, `openai-responses`, `openrouter`, `deepseek`, `groq`, `together`, `fireworks`, `gemini`, `meta`, `qwen`, `zai`, `kimi`, `ollama`, `lmstudio`, `chatgpt`.
 
 ## Các lệnh CLI thường dùng
 

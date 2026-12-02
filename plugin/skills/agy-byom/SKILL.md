@@ -19,7 +19,7 @@ When shell access is available, all common setup and diagnostics tasks run clean
 - **Auto-detect & add local runtimes** (Ollama, LM Studio, vLLM, llama.cpp): `agy-byom detect-local --add --sync --json`
 - **Add any cloud provider** (using env var for secret safety):
   `agy-byom add-provider --preset openrouter --api-key-env OPENROUTER_API_KEY --model anthropic/claude-sonnet-4.5 --sync --json`
-  Supported presets: `anthropic`, `openai`, `openai-responses`, `openrouter`, `deepseek`, `groq`, `together`, `fireworks`, `gemini`, `qwen`, `zai`, `kimi`, `ollama`, `lmstudio`, `chatgpt`
+  Supported presets: `anthropic`, `openai`, `openai-responses`, `openrouter`, `deepseek`, `groq`, `together`, `fireworks`, `gemini`, `meta`, `qwen`, `zai`, `kimi`, `ollama`, `lmstudio`, `chatgpt`
 - **Verify tool-calling compatibility**: `agy-byom test-tools --provider <id> --model <modelId> --json`
 - **ChatGPT Subscription OAuth**: `agy-byom chatgpt status --json` / `agy-byom chatgpt models --add --sync --json`
 - **Sync Antigravity (App 2.0 / IDE / CLI)**: `agy-byom sync-antigravity`

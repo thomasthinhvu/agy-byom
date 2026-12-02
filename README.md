@@ -115,7 +115,7 @@ git clone https://github.com/minhdevtry/agy-byom.git; cd agy-byom
 
 1. Open the **BYOM Studio** panel inside Antigravity.
 2. Go to **Connect** and pick one of:
-   - **Add API provider:** choose a preset (OpenAI, OpenAI Responses, Anthropic, OpenRouter, DeepSeek, Groq, Together, Fireworks, Google AI Studio, Qwen, Z.ai/GLM, Kimi, Ollama, LM Studio), enter your Base URL and API key, then click **Fetch models** and **Test** / **Test tools**.
+   - **Add API provider:** choose a preset (OpenAI, OpenAI Responses, Anthropic, OpenRouter, DeepSeek, Groq, Together, Fireworks, Google AI Studio, Meta AI / Muse, Qwen, Z.ai/GLM, Kimi, Ollama, LM Studio), enter your Base URL and API key, then click **Fetch models** and **Test** / **Test tools**.
    - **Detect local:** scan localhost for running Ollama, LM Studio, vLLM, or llama.cpp servers.
    - **ChatGPT Sign-in:** click **+ Add account** (or **Import `~/.codex`**) and then **Fetch & add models**. Add multiple accounts if you want automatic rotation.
 3. Click **Save & Apply**. Restart Antigravity only when the panel tells you on-disk settings changed.
@@ -142,7 +142,7 @@ agy-byom chatgpt models --add --sync
 agy-byom doctor --json
 ```
 
-Supported `--preset` values: `anthropic`, `openai`, `openai-responses`, `openrouter`, `deepseek`, `groq`, `together`, `fireworks`, `gemini`, `qwen`, `zai`, `kimi`, `ollama`, `lmstudio`, `chatgpt`.
+Supported `--preset` values: `anthropic`, `openai`, `openai-responses`, `openrouter`, `deepseek`, `groq`, `together`, `fireworks`, `gemini`, `meta`, `qwen`, `zai`, `kimi`, `ollama`, `lmstudio`, `chatgpt`.
 
 ## CLI commands
 

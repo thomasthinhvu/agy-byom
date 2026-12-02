@@ -133,6 +133,7 @@ type ResponsesOptions struct {
 	OfficialOpenAI bool // Enables prompt_cache_key and reasoning.encrypted_content
 	Subscription   bool // ChatGPT subscription (siwc): leading developer message, no max_output_tokens
 	CodexBackend   bool // ChatGPT Codex backend: stream-only, typed message items, strict schema validation
+	AllowMaxEffort bool // Preserves "max" reasoning effort instead of clamping to "xhigh" (e.g., Meta Model API)
 }
 
 type responsesReplaySig struct {
@@ -450,7 +451,7 @@ func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesReq
 			effort = opts.Model.Thinking.DefaultLevel
 		}
 		if effort != "" && !strings.EqualFold(effort, "off") {
-			out.Reasoning = &ResponsesReasoning{Effort: mapResponsesEffort(effort)}
+			out.Reasoning = &ResponsesReasoning{Effort: mapResponsesEffortFor(effort, opts.AllowMaxEffort)}
 			if opts.CodexBackend && out.Reasoning.Effort != "none" {
 				out.Reasoning.Summary = "auto"
 			}
@@ -586,6 +587,10 @@ func sanitizeResponsesInput(items []any) []any {
 }
 
 func mapResponsesEffort(effort string) string {
+	return mapResponsesEffortFor(effort, false)
+}
+
+func mapResponsesEffortFor(effort string, allowMax bool) string {
 	switch strings.ToLower(strings.TrimSpace(effort)) {
 	case "minimal":
 		return "minimal"
@@ -593,7 +598,12 @@ func mapResponsesEffort(effort string) string {
 		return "low"
 	case "medium":
 		return "medium"
-	case "xhigh", "max":
+	case "xhigh":
+		return "xhigh"
+	case "max":
+		if allowMax {
+			return "max"
+		}
 		return "xhigh"
 	default:
 		return "high"

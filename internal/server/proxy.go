@@ -587,6 +587,18 @@ func isOfficialOpenAIBase(baseURL string) bool {
 	return strings.EqualFold(u.Host, "api.openai.com")
 }
 
+func isMetaModelAPIBase(baseURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Host, "api.meta.ai")
+}
+
+func supportsResponsesNativeFeatures(baseURL string) bool {
+	return isOfficialOpenAIBase(baseURL) || isMetaModelAPIBase(baseURL)
+}
+
 func derivePromptCacheKey(providerID, modelID string) string {
 	sum := sha256.Sum256([]byte(providerID + ":" + modelID))
 	return "agy-byom-" + hex.EncodeToString(sum[:8])
@@ -687,7 +699,8 @@ func (s *Server) executeResponsesOnce(
 	ti auth.TokenInfo,
 	isSIWC bool,
 ) (int, int64, protocol.UsageSnapshot, error) {
-	officialOpenAI := isSIWC || isOfficialOpenAIBase(target.Provider.BaseURL)
+	allowMaxEffort := isMetaModelAPIBase(target.Provider.BaseURL)
+	officialOpenAI := isSIWC || supportsResponsesNativeFeatures(target.Provider.BaseURL)
 
 	prov := target.Provider
 	// The account's auth mode decides both the request dialect (Codex
@@ -714,6 +727,7 @@ func (s *Server) executeResponsesOnce(
 		OfficialOpenAI: officialOpenAI,
 		Subscription:   isSIWC && !isCodex,
 		CodexBackend:   isCodex,
+		AllowMaxEffort: allowMaxEffort,
 	})
 	if err != nil {
 		return http.StatusBadRequest, 0, protocol.UsageSnapshot{}, err

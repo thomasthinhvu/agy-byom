@@ -753,3 +753,21 @@ func TestSyncEndpointsExposeSettingsChanged(t *testing.T) {
 		t.Fatalf("expected non-empty syncError, got %v", rErr)
 	}
 }
+
+func TestMetaModelAPIBaseSupport(t *testing.T) {
+	if !isMetaModelAPIBase("https://api.meta.ai/v1") {
+		t.Fatal("expected api.meta.ai to be recognized as Meta Model API")
+	}
+	if !supportsResponsesNativeFeatures("https://api.meta.ai/v1") {
+		t.Fatal("expected api.meta.ai to enable native Responses API features")
+	}
+	if isMetaModelAPIBase("https://api.openai.com/v1") {
+		t.Fatal("did not expect api.openai.com to match isMetaModelAPIBase")
+	}
+	if got := buildOpenAIResponsesURL("https://api.meta.ai/v1"); got != "https://api.meta.ai/v1/responses" {
+		t.Fatalf("unexpected responses URL for Meta: %q", got)
+	}
+	if got := buildModelsListURL("https://api.meta.ai/v1"); got != "https://api.meta.ai/v1/models" {
+		t.Fatalf("unexpected models URL for Meta: %q", got)
+	}
+}

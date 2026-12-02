@@ -766,9 +766,10 @@ func (s *Server) handleTestTools(w http.ResponseWriter, r *http.Request) {
 		}
 		rReq, err := protocol.GeminiToResponses(gReq, protocol.ResponsesOptions{
 			TranslateOptions: tOpts,
-			OfficialOpenAI:   isSIWC || isOfficialOpenAIBase(provCopy.BaseURL),
+			OfficialOpenAI:   isSIWC || supportsResponsesNativeFeatures(provCopy.BaseURL),
 			Subscription:     isSIWC && !isCodex,
 			CodexBackend:     isCodex,
+			AllowMaxEffort:   isMetaModelAPIBase(provCopy.BaseURL),
 		})
 		if err != nil {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
@@ -828,7 +829,7 @@ func (s *Server) handleTestTools(w http.ResponseWriter, r *http.Request) {
 		} else {
 			var rResp protocol.ResponsesObject
 			if json.Unmarshal(respBody, &rResp) == nil {
-				gResp, _, parseErr = protocol.ResponsesUnaryToGemini(&rResp, modelID, isSIWC || isOfficialOpenAIBase(provCopy.BaseURL))
+				gResp, _, parseErr = protocol.ResponsesUnaryToGemini(&rResp, modelID, isSIWC || supportsResponsesNativeFeatures(provCopy.BaseURL))
 			}
 		}
 	default:

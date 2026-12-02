@@ -227,3 +227,40 @@ func TestResponsesReplayCacheEligibility(t *testing.T) {
 		})
 	}
 }
+
+func TestResponsesAllowMaxEffort(t *testing.T) {
+	req := &GeminiRequest{
+		Contents: []GeminiContent{{Role: "user", Parts: []GeminiPart{{Text: "hi"}}}},
+	}
+	model := config.ModelConfig{
+		ID:        "muse-spark-1.3",
+		Reasoning: true,
+		Thinking:  config.ThinkingConfig{Mode: "anthropic-adaptive", DefaultLevel: "max"},
+	}
+
+	openAIOut, err := GeminiToResponses(req, ResponsesOptions{
+		TranslateOptions: TranslateOptions{Model: model},
+		OfficialOpenAI:   true,
+	})
+	if err != nil {
+		t.Fatalf("GeminiToResponses(openai) error: %v", err)
+	}
+	if openAIOut.Reasoning == nil || openAIOut.Reasoning.Effort != "xhigh" {
+		t.Fatalf("expected OpenAI max effort clamped to xhigh, got %+v", openAIOut.Reasoning)
+	}
+
+	metaOut, err := GeminiToResponses(req, ResponsesOptions{
+		TranslateOptions: TranslateOptions{Model: model, PromptCache: true, PromptCacheKey: "meta-key"},
+		OfficialOpenAI:   true,
+		AllowMaxEffort:   true,
+	})
+	if err != nil {
+		t.Fatalf("GeminiToResponses(meta) error: %v", err)
+	}
+	if metaOut.Reasoning == nil || metaOut.Reasoning.Effort != "max" {
+		t.Fatalf("expected Meta max effort preserved, got %+v", metaOut.Reasoning)
+	}
+	if len(metaOut.Include) != 1 || metaOut.Include[0] != "reasoning.encrypted_content" {
+		t.Fatalf("expected reasoning.encrypted_content included, got %v", metaOut.Include)
+	}
+}

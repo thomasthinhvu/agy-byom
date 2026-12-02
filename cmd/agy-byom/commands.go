@@ -27,8 +27,12 @@ type providerPreset struct {
 	BaseURL       string
 	DefaultModel  string
 	Reasoning     bool
+	Efforts       []string
+	DefaultEffort string
+	Inputs        []string
 	ContextWindow int
 	MaxTokens     int
+	DefaultMaxOut int
 }
 
 var cliPresets = map[string]providerPreset{
@@ -41,6 +45,7 @@ var cliPresets = map[string]providerPreset{
 	"together":         {ID: "together", Name: "Together AI", API: "openai-compatible", Auth: "bearer", BaseURL: "https://api.together.xyz/v1", DefaultModel: "meta-llama/Llama-3.3-70B-Instruct-Turbo", Reasoning: false, ContextWindow: 128000, MaxTokens: 16384},
 	"fireworks":        {ID: "fireworks", Name: "Fireworks AI", API: "openai-compatible", Auth: "bearer", BaseURL: "https://api.fireworks.ai/inference/v1", DefaultModel: "accounts/fireworks/models/deepseek-v3", Reasoning: false, ContextWindow: 128000, MaxTokens: 16384},
 	"gemini":           {ID: "gemini-api", Name: "Google AI Studio", API: "openai-compatible", Auth: "bearer", BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai", DefaultModel: "gemini-2.5-pro", Reasoning: true, ContextWindow: 1000000, MaxTokens: 65536},
+	"meta":             {ID: "meta-muse", Name: "Meta AI / Muse", API: "openai-responses", Auth: "bearer", BaseURL: "https://api.meta.ai/v1", DefaultModel: "muse-spark-1.3", Reasoning: true, Efforts: []string{"minimal", "low", "medium", "high", "xhigh", "max"}, DefaultEffort: "high", Inputs: []string{"text", "image"}, ContextWindow: 1048576, MaxTokens: 131072, DefaultMaxOut: 32768},
 	"qwen":             {ID: "qwen", Name: "Qwen / DashScope", API: "openai-compatible", Auth: "bearer", BaseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", DefaultModel: "qwen-max", Reasoning: true, ContextWindow: 128000, MaxTokens: 32768},
 	"zai":              {ID: "zai", Name: "Z.ai / GLM", API: "openai-compatible", Auth: "bearer", BaseURL: "https://api.z.ai/api/paas/v4", DefaultModel: "glm-5.3", Reasoning: true, ContextWindow: 200000, MaxTokens: 32768},
 	"kimi":             {ID: "kimi", Name: "Moonshot / Kimi", API: "openai-compatible", Auth: "bearer", BaseURL: "https://api.moonshot.ai/v1", DefaultModel: "kimi-k2.5", Reasoning: true, ContextWindow: 256000, MaxTokens: 32768},
@@ -52,7 +57,7 @@ var cliPresets = map[string]providerPreset{
 func cmdAddProvider(args []string) error {
 	fs := flag.NewFlagSet("add-provider", flag.ExitOnError)
 	cfgPath := fs.String("config", "", "Path to config.json vault")
-	presetFlag := fs.String("preset", "", "Preset name (anthropic, openai, openai-responses, openrouter, deepseek, groq, together, fireworks, gemini, qwen, zai, kimi, ollama, lmstudio, chatgpt)")
+	presetFlag := fs.String("preset", "", "Preset name (anthropic, openai, openai-responses, openrouter, deepseek, groq, together, fireworks, gemini, meta, qwen, zai, kimi, ollama, lmstudio, chatgpt)")
 	idFlag := fs.String("id", "", "Provider ID")
 	nameFlag := fs.String("name", "", "Display name")
 	apiFlag := fs.String("api", "", "API dialect: anthropic-messages | openai-compatible | openai-responses")
@@ -70,9 +75,12 @@ func cmdAddProvider(args []string) error {
 	_ = fs.Parse(args)
 
 	presetKey := strings.ToLower(strings.TrimSpace(*presetFlag))
+	if presetKey == "muse" || presetKey == "meta-muse" {
+		presetKey = "meta"
+	}
 	p, hasPreset := cliPresets[presetKey]
 	if presetKey != "" && !hasPreset {
-		return fmt.Errorf("unknown preset %q (try: anthropic, openai, openai-responses, openrouter, deepseek, groq, ollama, lmstudio, chatgpt)", *presetFlag)
+		return fmt.Errorf("unknown preset %q (try: anthropic, openai, openai-responses, openrouter, deepseek, groq, together, fireworks, gemini, meta, qwen, zai, kimi, ollama, lmstudio, chatgpt)", *presetFlag)
 	}
 
 	id := strings.TrimSpace(*idFlag)
@@ -171,24 +179,42 @@ func cmdAddProvider(args []string) error {
 		} else if idx > 0 {
 			alias = strings.ToLower(strings.ReplaceAll(mid, "/", "-"))
 		}
+		inputs := append([]string{}, p.Inputs...)
+		if len(inputs) == 0 {
+			inputs = []string{"text"}
+		}
+		defaultMaxOut := p.DefaultMaxOut
+		if defaultMaxOut <= 0 {
+			defaultMaxOut = min(16384, maxOut)
+		} else if defaultMaxOut > maxOut {
+			defaultMaxOut = maxOut
+		}
 		mc := config.ModelConfig{
 			ID:            mid,
 			Alias:         alias,
 			Name:          mid,
 			Enabled:       true,
-			Inputs:        []string{"text"},
+			Inputs:        inputs,
 			Reasoning:     p.Reasoning || api == "anthropic-messages" || api == "openai-responses",
 			ContextWindow: ctxWin,
 			MaxTokens:     maxOut,
-			DefaultMaxOut: min(16384, maxOut),
+			DefaultMaxOut: defaultMaxOut,
 			SupportsTools: true,
 			Roles:         roles,
 		}
 		if mc.Reasoning {
+			efforts := append([]string{}, p.Efforts...)
+			if len(efforts) == 0 {
+				efforts = []string{"low", "medium", "high"}
+			}
+			defaultLevel := p.DefaultEffort
+			if defaultLevel == "" {
+				defaultLevel = "high"
+			}
 			mc.Thinking = config.ThinkingConfig{
 				Mode:         "anthropic-adaptive",
-				Efforts:      []string{"low", "medium", "high"},
-				DefaultLevel: "high",
+				Efforts:      efforts,
+				DefaultLevel: defaultLevel,
 			}
 		}
 		models = append(models, mc)

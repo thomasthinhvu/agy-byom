@@ -1489,6 +1489,7 @@ const HTML = `<!DOCTYPE html>
             <option value="together">Together AI</option>
             <option value="fireworks">Fireworks AI</option>
             <option value="gemini">Google AI Studio</option>
+            <option value="meta">Meta AI / Muse (api.meta.ai/v1)</option>
             <option value="qwen">Qwen / DashScope</option>
             <option value="zai">Z.ai / GLM</option>
             <option value="kimi">Moonshot / Kimi</option>
@@ -3726,6 +3727,7 @@ function addProviderPreset(kind) {
     together: { id: 'together-' + n, name: 'Together AI ' + n, api: 'openai-compatible', auth: 'bearer', baseUrl: 'https://api.together.xyz/v1', model: 'meta-llama/Llama-3.3-70B-Instruct-Turbo' },
     fireworks: { id: 'fireworks-' + n, name: 'Fireworks AI ' + n, api: 'openai-compatible', auth: 'bearer', baseUrl: 'https://api.fireworks.ai/inference/v1', model: 'accounts/fireworks/models/deepseek-v3' },
     gemini: { id: 'gemini-api-' + n, name: 'Google AI Studio ' + n, api: 'openai-compatible', auth: 'bearer', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-pro' },
+    meta: { id: 'meta-muse-' + n, name: 'Meta AI / Muse ' + n, api: 'openai-responses', auth: 'bearer', baseUrl: 'https://api.meta.ai/v1', model: 'muse-spark-1.3', inputs: ['text', 'image'], efforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'], defaultLevel: 'high', contextWindow: 1048576, maxTokens: 131072, defaultMaxOut: 32768 },
     qwen: { id: 'qwen-' + n, name: 'Qwen / DashScope ' + n, api: 'openai-compatible', auth: 'bearer', baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', model: 'qwen-max' },
     zai: { id: 'zai-' + n, name: 'Z.ai / GLM ' + n, api: 'openai-compatible', auth: 'bearer', baseUrl: 'https://api.z.ai/api/paas/v4', model: 'glm-5.3' },
     kimi: { id: 'kimi-' + n, name: 'Moonshot / Kimi ' + n, api: 'openai-compatible', auth: 'bearer', baseUrl: 'https://api.moonshot.ai/v1', model: 'kimi-k2.5' },
@@ -3737,9 +3739,9 @@ function addProviderPreset(kind) {
   state.config.providers.push({
     id: p.id, name: p.name, enabled: true, api: p.api, baseUrl: p.baseUrl, auth: p.auth, apiKey: '', source: p.auth === 'none' ? 'local' : 'manual',
     models: [{
-      id: p.model, alias: uniqueAlias(p.model), name: p.model, enabled: true, inputs: ['text'],
-      reasoning: isReasoning, thinking: { mode: isReasoning ? 'anthropic-adaptive' : 'off', efforts: ['low', 'medium', 'high'], defaultLevel: 'high' },
-      contextWindow: 200000, maxTokens: 32768, defaultMaxOut: 16384, supportsTools: true,
+      id: p.model, alias: uniqueAlias(p.model), name: p.model, enabled: true, inputs: p.inputs || ['text'],
+      reasoning: isReasoning, thinking: { mode: isReasoning ? 'anthropic-adaptive' : 'off', efforts: p.efforts || ['low', 'medium', 'high'], defaultLevel: p.defaultLevel || 'high' },
+      contextWindow: p.contextWindow || 200000, maxTokens: p.maxTokens || 32768, defaultMaxOut: p.defaultMaxOut || 16384, supportsTools: true,
     }],
   });
   state.openSettings[p.id] = true;
