@@ -47,7 +47,12 @@ try {
         Write-Warning "The downloaded binary will be installed WITHOUT integrity checks."
     } else {
         try {
-            $Sums = (Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -UseBasicParsing).Content
+            $SumsResp = Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -UseBasicParsing
+            $Sums = if ($SumsResp.Content -is [byte[]]) {
+                [System.Text.Encoding]::UTF8.GetString($SumsResp.Content)
+            } else {
+                [string]$SumsResp.Content
+            }
         } catch {
             throw "Could not download $BaseUrl/SHA256SUMS.txt - refusing to install an unverified binary. Set `$env:AGY_BYOM_SKIP_CHECKSUM = '1' to skip verification (not recommended). Original error: $_"
         }
