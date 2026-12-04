@@ -207,3 +207,40 @@ func TestIDESettingsBrokenJSONLeftUntouched(t *testing.T) {
 		t.Fatal("broken settings file must be left byte-identical")
 	}
 }
+
+func TestIDESettingsStrictNoCloudCodeProxy(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	cfg := ideTestConfig(t, path)
+
+	// First apply with CloudCodeProxy enabled (default).
+	if _, err := applyIDESettings(cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Now disable CloudCodeProxy (Strict Google Compliance).
+	off := false
+	cfg.Antigravity.CloudCodeProxy = &off
+	if GetIDESyncStatus(cfg).InSync {
+		t.Fatal("expected not inSync while local cloudCodeUrl is still present")
+	}
+	if _, err := applyIDESettings(cfg); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(path)
+	var doc map[string]any
+	_ = json.Unmarshal(raw, &doc)
+	if _, ok := doc[ideCloudCodeURLKey]; ok {
+		t.Fatal("cloudCodeUrl should be removed when CloudCodeProxy=false")
+	}
+	if _, ok := doc[ideDisableOneLSKey]; ok {
+		t.Fatal("disableOneLS should be removed when CloudCodeProxy=false")
+	}
+	env := doc[ideLSEnvKey].(map[string]any)
+	if env["GOOGLE_GEMINI_BASE_URL"] != EndpointBase(cfg) {
+		t.Fatalf("expected GOOGLE_GEMINI_BASE_URL kept for custom models, got %v", env)
+	}
+	if !GetIDESyncStatus(cfg).InSync {
+		t.Fatal("expected inSync after applying strict mode")
+	}
+}

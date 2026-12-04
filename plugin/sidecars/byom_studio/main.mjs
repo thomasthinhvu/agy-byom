@@ -1673,6 +1673,10 @@ const HTML = `<!DOCTYPE html>
           <div><div class="toggle-label">Unlock Orchestrator mode (free tiers)</div><div class="mut">Injects the tier-gated Orchestrator selector so accounts whose catalog lacks it can run Orchestrator/Executor on BYOM models, defaulting both slots to your BYOM models. Restart Antigravity after applying.</div></div>
           <label class="switch"><input type="checkbox" id="agy-unlock-orch" aria-label="Unlock Orchestrator mode" /><span class="switch-track" aria-hidden="true"></span></label>
         </div>
+        <div class="toggle-row">
+          <div><div class="toggle-label">Strict Google Compliance (skip Cloud Code proxy)</div><div class="mut">Routes 100% of Google Cloud Code traffic directly to Google without local proxying (disables <code>jetski.cloudCodeUrl</code>, <code>CLOUD_CODE_URL</code>, and <code>disableOneLS</code>). BYOM models use custom <code>gemini-api://</code> entries only. Restart Antigravity after applying.</div></div>
+          <label class="switch"><input type="checkbox" id="agy-strict-google" aria-label="Strict Google Compliance" /><span class="switch-track" aria-hidden="true"></span></label>
+        </div>
       </div>
     </section>
   </main>
@@ -3283,6 +3287,7 @@ function renderRoutingForm() {
   $('#agy-prefix').value = agy.modelPrefix || '';
   $('#agy-ide-settings-path').value = agy.ideSettingsPath || '';
   $('#agy-unlock-orch').checked = !!agy.unlockOrchestrator;
+  $('#agy-strict-google').checked = agy.cloudCodeProxy === false;
 }
 
 function collectRoutingAndSync() {
@@ -3317,6 +3322,7 @@ function collectRoutingAndSync() {
   state.config.antigravity.modelPrefix = $('#agy-prefix').value.trim();
   state.config.antigravity.ideSettingsPath = $('#agy-ide-settings-path').value.trim();
   state.config.antigravity.unlockOrchestrator = $('#agy-unlock-orch').checked;
+  state.config.antigravity.cloudCodeProxy = !$('#agy-strict-google').checked;
 }
 
 /* ---------- Activity (Feed) ---------- */

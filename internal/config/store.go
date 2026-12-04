@@ -454,6 +454,10 @@ func cloneConfig(cfg Config) Config {
 	out.Routing.TierMap = cloneMap(cfg.Routing.TierMap)
 	out.Routing.FallbackOrder = append([]string{}, cfg.Routing.FallbackOrder...)
 	out.Antigravity.SyncedModels = append([]string{}, cfg.Antigravity.SyncedModels...)
+	if cfg.Antigravity.CloudCodeProxy != nil {
+		v := *cfg.Antigravity.CloudCodeProxy
+		out.Antigravity.CloudCodeProxy = &v
+	}
 	return out
 }
 

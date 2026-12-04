@@ -121,16 +121,22 @@ func GetIDESyncStatus(cfg config.Config) IDESyncStatus {
 		st.Note = "settings.json is not plain JSON (comments/trailing commas?); agy-byom will not modify it automatically"
 		return st
 	}
-	st.InSync = ideDocInSync(doc, base)
+	st.InSync = ideDocInSync(doc, base, cfg.Antigravity.ShouldProxyCloudCode())
 	return st
 }
 
-func ideDocInSync(doc map[string]any, base string) bool {
-	if url, _ := doc[ideCloudCodeURLKey].(string); strings.TrimRight(url, "/") != base {
-		return false
-	}
-	if oneLS, _ := doc[ideDisableOneLSKey].(bool); !oneLS {
-		return false
+func ideDocInSync(doc map[string]any, base string, proxyCloudCode bool) bool {
+	if proxyCloudCode {
+		if url, _ := doc[ideCloudCodeURLKey].(string); strings.TrimRight(url, "/") != base {
+			return false
+		}
+		if oneLS, _ := doc[ideDisableOneLSKey].(bool); !oneLS {
+			return false
+		}
+	} else {
+		if url, _ := doc[ideCloudCodeURLKey].(string); strings.HasPrefix(url, "http://127.0.0.1:") || strings.HasPrefix(url, "http://localhost:") {
+			return false
+		}
 	}
 	env, _ := doc[ideLSEnvKey].(map[string]any)
 	if env == nil {
@@ -271,10 +277,17 @@ func applyIDESettings(cfg config.Config) (bool, error) {
 		return false, err
 	}
 
-	doc[ideCloudCodeURLKey] = base
-	// One LS (main-process spawn) drops languageServerEnv; force extension-host
-	// spawn so GEMINI_API_KEY / GOOGLE_GEMINI_BASE_URL actually reach the LS.
-	doc[ideDisableOneLSKey] = true
+	if cfg.Antigravity.ShouldProxyCloudCode() {
+		doc[ideCloudCodeURLKey] = base
+		// One LS (main-process spawn) drops languageServerEnv; force extension-host
+		// spawn so GEMINI_API_KEY / GOOGLE_GEMINI_BASE_URL actually reach the LS.
+		doc[ideDisableOneLSKey] = true
+	} else if url, _ := doc[ideCloudCodeURLKey].(string); strings.HasPrefix(url, "http://127.0.0.1:") || strings.HasPrefix(url, "http://localhost:") {
+		delete(doc, ideCloudCodeURLKey)
+		if oneLS, _ := doc[ideDisableOneLSKey].(bool); oneLS {
+			delete(doc, ideDisableOneLSKey)
+		}
+	}
 
 	env, _ := doc[ideLSEnvKey].(map[string]any)
 	if env == nil {

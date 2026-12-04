@@ -158,8 +158,23 @@ type AntigravityConfig struct {
 	// whose catalog lacks it (e.g., free tiers) can use Orchestrator/Executor
 	// with BYOM models. Opt-in; off by default. When on, BYOM models also lead
 	// the orchestrator/executor role lists so they become the silent defaults.
-	UnlockOrchestrator bool    `json:"unlockOrchestrator"`
-	SyncedModels      []string `json:"syncedModels,omitempty"`
+	UnlockOrchestrator bool `json:"unlockOrchestrator"`
+	// CloudCodeProxy controls whether Antigravity's Cloud Code endpoint
+	// (jetski.cloudCodeUrl / CLOUD_CODE_URL / AICODE_ENDPOINT_URL) and
+	// codeiumDev.disableOneLS are routed via the local gateway. Set to false
+	// for strict Google compliance (Cloud Code traffic goes straight to Google).
+	// Nil defaults to true.
+	CloudCodeProxy *bool    `json:"cloudCodeProxy,omitempty"`
+	SyncedModels   []string `json:"syncedModels,omitempty"`
+}
+
+// ShouldProxyCloudCode reports whether Cloud Code endpoint routing is enabled.
+// Defaults to true when CloudCodeProxy is nil for backwards compatibility.
+func (a AntigravityConfig) ShouldProxyCloudCode() bool {
+	if a.CloudCodeProxy == nil {
+		return true
+	}
+	return *a.CloudCodeProxy
 }
 
 func DefaultConfig() Config {
