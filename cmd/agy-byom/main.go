@@ -255,6 +255,13 @@ func cmdDoctor(args []string) error {
 
 	siwc := auth.NewSIWCManager(auth.DefaultChatGPTAccountsPath(filepath.Dir(store.Path())), nil)
 	chatgptAccounts, _ := siwc.List()
+	enabledChatGPT := 0
+	for _, a := range chatgptAccounts {
+		if !a.Disabled && a.Status != "reauth_required" {
+			enabledChatGPT++
+		}
+	}
+	compliance := config.EvaluateCompliance(cfg, enabledChatGPT)
 
 	client := &http.Client{Timeout: 3 * time.Second}
 	gatewayOnline := false
@@ -291,6 +298,7 @@ func cmdDoctor(args []string) error {
 			"providers":       len(cfg.Providers),
 			"validationOk":    valErr == nil,
 			"antigravity":     st,
+			"compliance":      compliance,
 			"chatgptAccounts": chatgptAccounts,
 			"gatewayOnline":   gatewayOnline,
 			"endpoint":        base,
@@ -313,6 +321,11 @@ func cmdDoctor(args []string) error {
 		fmt.Println("  ✓ Security & SSRF validation passed")
 	}
 	fmt.Printf("[ChatGPT OAuth]    %d account(s) saved\n", len(chatgptAccounts))
+	fmt.Printf("[Compliance Audit] level=%s (strictGoogle=%v, cloudCodeProxy=%v, chatgptOAuth=%v)\n",
+		compliance.Level, compliance.StrictGoogleMode, compliance.CloudCodeProxyEnabled, compliance.ChatGPTOAuthActive)
+	for _, w := range compliance.Warnings {
+		fmt.Printf("  ! %s\n", w)
+	}
 	fmt.Printf("[Antigravity App]  %s (inSync=%v, synced=%d, pending=%d)\n", st.SettingsPath, st.InSync, len(st.SyncedKeys), len(st.PendingKeys))
 	if st.IDE.Installed {
 		fmt.Printf("[Antigravity IDE]  %s (inSync=%v)\n", st.IDE.SettingsPath, st.IDE.InSync)

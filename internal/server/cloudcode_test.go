@@ -496,3 +496,18 @@ func TestUnlockOrchestratorPlaceholderInjection(t *testing.T) {
 		t.Fatalf("expected BYOM-first roles when enabled, got orch=%s exec=%s", orch, exec)
 	}
 }
+
+func TestAllowedGoogleUpstreamGuard(t *testing.T) {
+	if !isAllowedGoogleUpstream("https://cloudcode-pa.googleapis.com") {
+		t.Fatal("expected cloudcode-pa.googleapis.com allowed")
+	}
+	if !isAllowedGoogleUpstream("https://daily-cloudcode-pa.googleapis.com") {
+		t.Fatal("expected daily-cloudcode-pa.googleapis.com allowed")
+	}
+	if isAllowedGoogleUpstream("http://cloudcode-pa.googleapis.com") {
+		t.Fatal("expected plain http rejected")
+	}
+	if isAllowedGoogleUpstream("https://evil.googleapis.com.attacker.test") {
+		t.Fatal("expected lookalike domain rejected")
+	}
+}

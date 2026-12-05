@@ -90,6 +90,21 @@ func BuildCustomModelsList(cfg config.Config) []CustomModelEntry {
 			})
 		}
 	}
+	if cfg.Antigravity.ExposeTierAliases && len(out) > 0 {
+		for _, slot := range []struct {
+			id    string
+			label string
+		}{
+			{id: "byom-auto", label: prefix + "BYOM Auto (Smart Default)"},
+			{id: "byom-fast", label: prefix + "BYOM Fast (Hot-Swap)"},
+			{id: "byom-reasoning", label: prefix + "BYOM Reasoning (Hot-Swap)"},
+		} {
+			out = append(out, CustomModelEntry{
+				ModelName: fmt.Sprintf("gemini-api://%s/models/%s", base, slot.id),
+				Label:     slot.label,
+			})
+		}
+	}
 	return out
 }
 

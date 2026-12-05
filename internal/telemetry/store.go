@@ -358,6 +358,21 @@ func (s *Store) Reset() {
 	}
 }
 
+// ModelPerfSnapshot returns request count, error count, and average TTFT for one modelRef.
+func (s *Store) ModelPerfSnapshot(modelRef string) (requests, errors, avgTTFTMs int64, ok bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ms, found := s.state.ByModel[modelRef]
+	if !found || ms == nil {
+		return 0, 0, 0, false
+	}
+	var ttft int64
+	if ms.TTFTCount > 0 {
+		ttft = ms.TotalTTFTMs / ms.TTFTCount
+	}
+	return ms.Requests, ms.Errors, ttft, true
+}
+
 func (s *Store) Summary(recentLimit int) Summary {
 	s.mu.RLock()
 	defer s.mu.RUnlock()

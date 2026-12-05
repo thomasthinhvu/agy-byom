@@ -337,3 +337,64 @@ func TestLegacySourceAndTagSanitizedOnLoad(t *testing.T) {
 		t.Fatalf("API key lost on save")
 	}
 }
+
+func TestMultiKeyPoolPersistenceAndCompliance(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	store, err := NewStore(path)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := store.Get()
+	cfg.Providers = []ProviderConfig{{
+		ID:          "meta-muse",
+		Name:        "Meta AI / Muse",
+		Enabled:     true,
+		API:         "openai-responses",
+		BaseURL:     "https://api.meta.ai/v1",
+		AuthType:    "bearer",
+		KeyStrategy: "round-robin",
+		Keys: []KeyEntry{
+			{ID: "k2", Label: "Backup", APIKey: NewSecret("LLM_backup_secret_2222"), Enabled: true, Priority: 2},
+			{ID: "k1", Label: "Primary", APIKey: NewSecret("LLM_primary_secret_1111"), Enabled: true, Priority: 1},
+		},
+		Models: []ModelConfig{{ID: "muse-spark-1.3", Alias: "muse-spark-1.3", Enabled: true}},
+	}}
+	if err := store.Save(cfg); err != nil {
+		t.Fatalf("Save multi-key: %v", err)
+	}
+
+	eff := store.Get().Providers[0].EffectiveKeys()
+	if len(eff) != 2 || eff[0].ID != "k1" || eff[1].ID != "k2" {
+		t.Fatalf("unexpected EffectiveKeys order: %+v", eff)
+	}
+
+	pub, _ := json.Marshal(store.Get())
+	if strings.Contains(string(pub), "LLM_primary_secret_1111") || strings.Contains(string(pub), "LLM_backup_secret_2222") {
+		t.Fatalf("pool secrets leaked in JSON: %s", string(pub))
+	}
+
+	// UpdateFromAPI preserves masked pool secrets
+	incoming := store.Get()
+	incoming.Providers[0].Keys[0].APIKey = NewSecret(incoming.Providers[0].Keys[0].APIKey.Masked())
+	incoming.Providers[0].Keys[1].APIKey = NewSecret(incoming.Providers[0].Keys[1].APIKey.Masked())
+	updated, err := store.UpdateFromAPI(incoming)
+	if err != nil {
+		t.Fatalf("UpdateFromAPI: %v", err)
+	}
+	if updated.Providers[0].Keys[0].APIKey.Expose() != "LLM_backup_secret_2222" {
+		t.Fatalf("pool key k2 lost during masked update")
+	}
+
+	// Compliance report checks
+	off := false
+	updated.Antigravity.CloudCodeProxy = &off
+	rep := EvaluateCompliance(updated, 0)
+	if rep.Level != "strict" || !rep.StrictGoogleMode {
+		t.Fatalf("expected strict compliance, got %+v", rep)
+	}
+	repCaution := EvaluateCompliance(updated, 2)
+	if repCaution.Level != "caution" || !repCaution.ChatGPTMultiAccount {
+		t.Fatalf("expected caution for multi-account ChatGPT OAuth, got %+v", repCaution)
+	}
+}

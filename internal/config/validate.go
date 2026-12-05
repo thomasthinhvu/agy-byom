@@ -77,7 +77,31 @@ func ValidateConfig(cfg *Config) error {
 		if err := ValidateUpstreamURL(p.BaseURL, cfg.Server.AllowInsecureLAN); err != nil {
 			return fmt.Errorf("provider %q: %w", p.ID, err)
 		}
-		if p.Enabled && p.AuthType != "none" && p.AuthType != "chatgpt-oauth" && p.APIKey.IsEmpty() {
+		p.KeyStrategy = strings.ToLower(strings.TrimSpace(p.KeyStrategy))
+		if p.KeyStrategy == "" {
+			p.KeyStrategy = "fill-first"
+		}
+		switch p.KeyStrategy {
+		case "fill-first", "round-robin", "least-errors":
+		default:
+			return fmt.Errorf("provider %q: unsupported keyStrategy %q", p.ID, p.KeyStrategy)
+		}
+		if p.DailyRequestCap < 0 {
+			return fmt.Errorf("provider %q: dailyRequestCap cannot be negative", p.ID)
+		}
+		seenKeyIDs := make(map[string]bool, len(p.Keys))
+		for ki := range p.Keys {
+			k := &p.Keys[ki]
+			k.ID = strings.TrimSpace(k.ID)
+			if k.ID == "" {
+				k.ID = fmt.Sprintf("key-%d", ki+1)
+			}
+			if seenKeyIDs[k.ID] {
+				return fmt.Errorf("provider %q: duplicate key id %q", p.ID, k.ID)
+			}
+			seenKeyIDs[k.ID] = true
+		}
+		if p.Enabled && p.AuthType != "none" && p.AuthType != "chatgpt-oauth" && p.APIKey.IsEmpty() && len(p.EffectiveKeys()) == 0 {
 			return fmt.Errorf("provider %q: apiKey is required when enabled", p.ID)
 		}
 

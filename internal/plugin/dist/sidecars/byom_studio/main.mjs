@@ -1450,6 +1450,7 @@ const HTML = `<!DOCTYPE html>
           <span class="tick" style="left:50%"></span>
           <span class="tick" style="left:80%"></span>
         </div>
+        <div class="mut" id="ctx-advice" style="margin-top:6px;"></div>
       </div>
 
       <div class="card">
@@ -1506,6 +1507,9 @@ const HTML = `<!DOCTYPE html>
           <span class="ch-title">ChatGPT Sign-in <span class="badge b-gray" id="chatgpt-pool-ready">0/0 ready</span></span>
         </div>
         <div class="mut" style="margin-bottom:8px;">Sign in with your ChatGPT plan (separate from OpenAI API keys). Enabled accounts rotate automatically on rate limits.</div>
+        <div class="mut" style="margin-bottom:8px;padding:6px 8px;border-radius:6px;background:rgba(245,158,11,0.1);border:1px solid rgba(245,158,11,0.3);">
+          <strong>Account safety note:</strong> Rotating multiple consumer ChatGPT OAuth subscriptions may violate OpenAI Terms of Service. Prefer official API keys (Meta AI / Muse, OpenAI Platform, Anthropic) or local LLMs for zero ban risk.
+        </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;">
           <button type="button" class="btn btn-sm" id="btn-chatgpt-signin" aria-label="Sign in to ChatGPT account">+ Add account</button>
           <button type="button" class="btn btn-sm" id="btn-chatgpt-import-codex" title="Import an existing Codex CLI login from ~/.codex/auth.json">Import ~/.codex</button>
@@ -1677,6 +1681,13 @@ const HTML = `<!DOCTYPE html>
           <div><div class="toggle-label">Strict Google Compliance (skip Cloud Code proxy)</div><div class="mut">Routes 100% of Google Cloud Code traffic directly to Google without local proxying (disables <code>jetski.cloudCodeUrl</code>, <code>CLOUD_CODE_URL</code>, and <code>disableOneLS</code>). BYOM models use custom <code>gemini-api://</code> entries only. Restart Antigravity after applying.</div></div>
           <label class="switch"><input type="checkbox" id="agy-strict-google" aria-label="Strict Google Compliance" /><span class="switch-track" aria-hidden="true"></span></label>
         </div>
+      </div>
+      <div class="card">
+        <div class="ch">
+          <span class="ch-title">Compliance Checklist <span class="badge b-gray" id="compliance-badge">—</span></span>
+          <button type="button" class="btn btn-sm btn-primary" id="btn-apply-strict-mode">Apply Strict Safe Mode</button>
+        </div>
+        <div id="compliance-details" class="mut">Checking configuration…</div>
       </div>
     </section>
   </main>
@@ -2059,6 +2070,7 @@ function renderAll(isBackgroundPoll = false) {
   renderUsage();
   renderActivity();
   renderIntegration();
+  renderCompliance();
   renderChatGPTAccounts();
 
   if (!state.dirty && state.config) {
@@ -2686,12 +2698,23 @@ function renderUsage() {
     const bar = $('#ctx-bar');
     bar.style.width = Math.max(1.5, pct) + '%';
     bar.className = 'fill' + (ctx.advice === 'compact' ? ' danger' : ctx.advice === 'watch' ? ' warn' : '');
+    const advEl = $('#ctx-advice');
+    if (advEl) {
+      if (ctx.advice === 'compact') {
+        advEl.textContent = 'Context is heavily loaded — run /compact or switch to a 1M-context model (e.g. muse-spark-1.3).';
+      } else if (ctx.advice === 'watch') {
+        advEl.textContent = 'Context usage elevated — Smart Router will auto-escalate to a larger context window if needed.';
+      } else {
+        advEl.textContent = '';
+      }
+    }
   } else {
     $('#ctx-mod').textContent = 'Idle';
     $('#ctx-mod').className = 'badge b-gray';
     $('#ctx-txt').textContent = '0 / 1.0M (0%)';
     $('#ctx-bar').style.width = '0%';
     $('#ctx-bar').className = 'fill';
+    if ($('#ctx-advice')) $('#ctx-advice').textContent = '';
   }
 
   renderProviderUsageCards();
@@ -2763,6 +2786,47 @@ function renderProviders() {
     const hdrEntries = Object.entries(p.customHeaders || {});
     const disc = state.discovered[pid];
     const isOAuth = p.auth === 'chatgpt-oauth';
+    const isKeyBased = !isOAuth && p.auth !== 'none';
+    const keyStatuses = (state.overview?.keyPools || []).filter((k) => k.providerId === pid);
+    const hasKeyCooldown = keyStatuses.some((k) => k.status && k.status !== 'active');
+    const keyPoolBlock = isKeyBased ? (
+      '<div style="margin-top:10px;">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+          '<label class="mut">Backup API Key Pool (rotates automatically on 429/401/402)</label>' +
+          '<div style="display:flex;gap:6px;">' +
+            (hasKeyCooldown ? '<button type="button" class="btn btn-sm p-key-reset">Reset cooldown</button>' : '') +
+            '<button type="button" class="btn btn-sm p-add-key">+ Add backup key</button>' +
+          '</div>' +
+        '</div>' +
+        '<div class="grid-2" style="margin-top:6px;">' +
+          '<div class="field"><label>Key rotation strategy</label>' +
+            '<select class="p-key-strategy">' +
+              '<option value="fill-first" ' + ((p.keyStrategy || 'fill-first') === 'fill-first' ? 'selected' : '') + '>fill-first (priority order)</option>' +
+              '<option value="round-robin" ' + (p.keyStrategy === 'round-robin' ? 'selected' : '') + '>round-robin (spread load)</option>' +
+              '<option value="least-errors" ' + (p.keyStrategy === 'least-errors' ? 'selected' : '') + '>least-errors (healthiest first)</option>' +
+            '</select>' +
+          '</div>' +
+          '<div class="field"><label>Daily request cap (0 = unlimited)</label>' +
+            '<input type="number" class="p-daily-cap" min="0" value="' + (Number(p.dailyRequestCap) || 0) + '" />' +
+          '</div>' +
+        '</div>' +
+        '<div class="key-list" style="margin-top:6px;display:flex;flex-direction:column;gap:6px;">' +
+          (p.keys || []).map((k, ki) => {
+            const ks = keyStatuses.find((s) => s.keyId === k.id);
+            const stBadge = ks && ks.status !== 'active'
+              ? '<span class="badge b-warn" title="' + esc(ks.cooldownReason || '') + '">' + esc(ks.status) + '</span>'
+              : (ks ? '<span class="badge b-ok">active (' + (ks.requestCount || 0) + ')</span>' : '');
+            return '<div class="hdr-row k-row" data-ki="' + ki + '">' +
+              '<input type="checkbox" class="k-en" title="Enable key" ' + (k.enabled !== false ? 'checked' : '') + ' />' +
+              '<input type="text" class="k-label" placeholder="Label (e.g. Key 2)" value="' + esc(k.label || '') + '" style="max-width:130px;" />' +
+              '<input type="password" class="k-val" placeholder="Backup API key…" value="' + esc(k.apiKey || '') + '" autocomplete="off" />' +
+              stBadge +
+              '<button type="button" class="btn btn-sm btn-danger k-del">Remove</button>' +
+            '</div>';
+          }).join('') +
+        '</div>' +
+      '</div>'
+    ) : '';
     const accountField = (isOAuth || p.api === 'openai-responses') ? (
       '<div class="field"><label>ChatGPT account</label>' +
         '<select class="p-account">' +
@@ -2798,6 +2862,7 @@ function renderProviders() {
             '<div class="field"><label>Base URL</label><input type="text" class="p-url" value="' + esc(p.baseUrl) + '" /></div>' +
             '<div class="field span-2"><label>API key (leave masked value to keep)</label><input type="password" class="p-key" value="' + esc(p.apiKey || '') + '" placeholder="' + (isOAuth ? 'Managed by ChatGPT OAuth' : 'Enter API key…') + '" autocomplete="off" /></div>' +
           '</div>' +
+          keyPoolBlock +
           '<details class="disclosure p-adv-details"' + (advOpen ? ' open' : '') + '>' +
             '<summary>' + esc(advSummary) + '</summary>' +
             '<div class="disclosure-body">' +
@@ -2982,6 +3047,25 @@ function bindProviderEvents() {
         p.apiKey = body.querySelector('.p-key').value.trim();
         const acctSel = body.querySelector('.p-account');
         if (acctSel) p.accountId = acctSel.value;
+
+        const keyStrat = body.querySelector('.p-key-strategy');
+        if (keyStrat) p.keyStrategy = keyStrat.value;
+        const dailyCap = body.querySelector('.p-daily-cap');
+        if (dailyCap) p.dailyRequestCap = Math.max(0, Number(dailyCap.value) || 0);
+        const kRows = body.querySelectorAll('.k-row');
+        if (kRows.length || body.querySelector('.key-list')) {
+          const prevKeys = p.keys || [];
+          p.keys = Array.from(kRows).map((kr, idx) => {
+            const old = prevKeys[Number(kr.dataset.ki)] || {};
+            return {
+              id: old.id || ('key-' + (idx + 1)),
+              label: kr.querySelector('.k-label').value.trim(),
+              apiKey: kr.querySelector('.k-val').value.trim(),
+              enabled: kr.querySelector('.k-en').checked,
+              priority: idx + 1,
+            };
+          });
+        }
 
         const hdrs = {};
         body.querySelectorAll('.hdr-row').forEach((hr) => {
@@ -3233,6 +3317,34 @@ function bindProviderEvents() {
         syncProvBody(true);
       };
     });
+    const addKeyBtn = card.querySelector('.p-add-key');
+    if (addKeyBtn) {
+      addKeyBtn.onclick = () => {
+        const p = getP();
+        p.keys = p.keys || [];
+        p.keys.push({ id: 'key-' + (p.keys.length + 1), label: 'Key ' + (p.keys.length + 1), apiKey: '', enabled: true, priority: p.keys.length + 1 });
+        markDirty(true);
+        renderProviders();
+      };
+    }
+    card.querySelectorAll('.k-del').forEach((b) => {
+      b.onclick = () => {
+        b.closest('.k-row').remove();
+        syncProvBody(true);
+      };
+    });
+    const resetKeyBtn = card.querySelector('.p-key-reset');
+    if (resetKeyBtn) {
+      resetKeyBtn.onclick = async () => {
+        try {
+          await api('/api/keys/reset-cooldown', 'POST', { providerId: getP().id });
+          toast('Key cooldowns cleared.');
+          await loadAll(false);
+        } catch (err) {
+          toast('Reset failed: ' + err.message, 'err');
+        }
+      };
+    }
   });
 }
 
@@ -3381,6 +3493,23 @@ function renderIntegration() {
     (ide.installed ? '<div class="mut">IDE: <code>' + esc(ide.settingsPath || '—') + '</code>' + (ide.backupExists ? ' · .agy-byom.bak present' : '') + (ide.note ? ' · ' + esc(ide.note) : '') + '</div>' : '') +
     '<div class="mut" style="margin-top:6px;">Native Google, Claude, and GPT models stay untouched; only BYOM entries are appended. If newly synced models do not appear, restart Antigravity.</div>';
   $('#agy-snippet').textContent = JSON.stringify({ modelProvider: 'gemini', customModelsConfig: { customModels: agy.snippet || [] } }, null, 2);
+}
+
+function renderCompliance() {
+  const c = state.overview?.compliance;
+  const badge = $('#compliance-badge');
+  const box = $('#compliance-details');
+  if (!c || !badge || !box) return;
+  badge.textContent = String(c.level || 'standard').toUpperCase();
+  badge.className = 'badge ' + (c.level === 'strict' ? 'b-ok' : c.level === 'caution' ? 'b-err' : 'b-warn');
+  const checks = [
+    (c.loopbackOnly ? '✓' : '✕') + ' Loopback-only binding (127.0.0.1)',
+    (c.httpsUpstreamsOnly ? '✓' : '!') + ' HTTPS-only remote upstreams',
+    (c.strictGoogleMode ? '✓' : '!') + ' Strict Google mode (no Cloud Code proxy / no catalog unlock)',
+    (!c.chatgptOAuthActive ? '✓' : '!') + ' Official API keys / Local LLMs only (no consumer OAuth rotation)',
+  ];
+  const warns = (c.warnings || []).map((w) => '<div style="margin-top:4px;color:var(--by-warn);">• ' + esc(w) + '</div>').join('');
+  box.innerHTML = '<div>' + checks.map((x) => '<div>' + esc(x) + '</div>').join('') + '</div>' + warns;
 }
 
 /* ---------- Save, Sync & Probes ---------- */
@@ -3947,6 +4076,20 @@ function init() {
     catch (err) { toast(err.message, 'err'); }
   };
   $('#btn-agy-apply').onclick = (e) => applyAntigravitySync(e.currentTarget);
+  const strictBtn = $('#btn-apply-strict-mode');
+  if (strictBtn) {
+    strictBtn.onclick = async () => {
+      if (!state.config) return;
+      state.config.antigravity = state.config.antigravity || {};
+      state.config.antigravity.cloudCodeProxy = false;
+      state.config.antigravity.unlockOrchestrator = false;
+      $('#agy-strict-google').checked = true;
+      $('#agy-unlock-orch').checked = false;
+      markDirty(true);
+      await saveConfig();
+      await applyAntigravitySync(strictBtn);
+    };
+  }
   $('#btn-agy-remove').onclick = async (e) => {
     const btn = e.currentTarget;
     btn.disabled = true;
@@ -4051,5 +4194,6 @@ app.api('/api/chatgpt/usage', (data) => proxyGateway('/api/v1/chatgpt/usage', {
 app.api('/api/antigravity/sync', (data) => proxyGateway('/api/v1/antigravity/sync', { method: 'POST', body: JSON.stringify(data || {}) }), 'POST');
 app.api('/api/metrics/reset', () => proxyGateway('/api/v1/metrics/reset', { method: 'POST', body: '{}' }), 'POST');
 app.api('/api/breaker/reset', () => proxyGateway('/api/v1/breaker/reset', { method: 'POST', body: '{}' }), 'POST');
+app.api('/api/keys/reset-cooldown', (data) => proxyGateway('/api/v1/keys/reset-cooldown', { method: 'POST', body: JSON.stringify(data || {}) }), 'POST');
 
 app.run();

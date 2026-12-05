@@ -167,3 +167,67 @@ func TestResolveOrchestratorPlaceholder(t *testing.T) {
 		t.Fatalf("placeholder route active while unlock disabled")
 	}
 }
+
+type fakeMetrics struct {
+	data map[string]ModelPerf
+}
+
+func (f fakeMetrics) ModelPerf(ref string) (ModelPerf, bool) {
+	v, ok := f.data[ref]
+	return v, ok
+}
+
+func TestContextWindowGuardAndVirtualSlotsAndTelemetryRanking(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Providers = []config.ProviderConfig{
+		{
+			ID: "small", Name: "Small", Enabled: true, API: "openai-compatible", BaseURL: "https://api.small.example.com", APIKey: config.NewSecret("sk-s"),
+			Models: []config.ModelConfig{{ID: "small-128k", Alias: "small-128k", Enabled: true, ContextWindow: 128000, SupportsTools: true, Reasoning: true}},
+		},
+		{
+			ID: "slow", Name: "Slow 1M", Enabled: true, API: "openai-responses", BaseURL: "https://api.slow.example.com", APIKey: config.NewSecret("sk-sl"),
+			Models: []config.ModelConfig{{ID: "slow-1m", Alias: "slow-1m", Enabled: true, ContextWindow: 1048576, SupportsTools: true, Reasoning: true}},
+		},
+		{
+			ID: "fast", Name: "Fast 1M", Enabled: true, API: "openai-responses", BaseURL: "https://api.fast.example.com", APIKey: config.NewSecret("sk-f"),
+			Models: []config.ModelConfig{{ID: "fast-1m", Alias: "fast-1m", Enabled: true, ContextWindow: 1048576, SupportsTools: true, Reasoning: true}},
+		},
+	}
+	cfg.Routing.DefaultModel = "small/small-128k"
+	cfg.Routing.TierMap = map[string]string{"flash": "fast/fast-1m", "pro": "slow/slow-1m"}
+	guard := NewGuard(cfg.Guardrails)
+
+	// 1. Virtual slot byom-auto resolves to DefaultModel
+	planAuto, err := Resolve(cfg, "byom-auto", protocol.RequestSignals{}, guard)
+	if err != nil || planAuto.Primary.Ref != "small/small-128k" || planAuto.Primary.Reason != "virtual:auto" {
+		t.Fatalf("unexpected byom-auto plan: %+v err=%v", planAuto.Primary, err)
+	}
+
+	// 2. Context-Window Guard: 200K tokens escalates away from 128K model to 1M model and filters 128K fallbacks
+	metrics := fakeMetrics{data: map[string]ModelPerf{
+		"slow/slow-1m": {Requests: 10, Errors: 4, AvgTTFTMs: 2500},
+		"fast/fast-1m": {Requests: 10, Errors: 0, AvgTTFTMs: 350},
+	}}
+	planEsc, err := ResolveWithMetrics(cfg, "small-128k", protocol.RequestSignals{ApproxInputTokens: 200000, HasTools: true}, guard, metrics)
+	if err != nil {
+		t.Fatalf("ResolveWithMetrics error: %v", err)
+	}
+	if planEsc.Primary.Reason != "context-escalation" || planEsc.Primary.Model.ContextWindow < 230000 {
+		t.Fatalf("expected context-escalation to 1M model, got %+v", planEsc.Primary)
+	}
+	for _, fb := range planEsc.Fallbacks {
+		if fb.Ref == "small/small-128k" {
+			t.Fatalf("expected 128K fallback filtered out for 200K prompt")
+		}
+	}
+
+	// 3. Telemetry ranking puts fast/fast-1m ahead of slow/slow-1m in dynamic fallback pool
+	cfg.Routing.FallbackOrder = nil
+	planRank, err := ResolveWithMetrics(cfg, "small-128k", protocol.RequestSignals{}, guard, metrics)
+	if err != nil || len(planRank.Fallbacks) < 2 {
+		t.Fatalf("expected >=2 fallbacks, got %+v err=%v", planRank.Fallbacks, err)
+	}
+	if planRank.Fallbacks[0].Ref != "fast/fast-1m" {
+		t.Fatalf("expected lower-error/faster fallback first, got %s", planRank.Fallbacks[0].Ref)
+	}
+}

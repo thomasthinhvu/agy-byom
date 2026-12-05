@@ -422,16 +422,43 @@ type siwcTokenAttemptError struct {
 func (e *siwcTokenAttemptError) Error() string { return e.err.Error() }
 func (e *siwcTokenAttemptError) Unwrap() error { return e.err }
 
+// isCachedAccountLowQuota checks the in-memory usage cache (non-blocking, zero I/O)
+// to detect accounts that are already known to be exhausted or nearly out (<5% left).
+func (m *SIWCManager) isCachedAccountLowQuota(accountID string, now time.Time) bool {
+	m.usageMu.Lock()
+	defer m.usageMu.Unlock()
+	if m.usageCache == nil {
+		return false
+	}
+	entry, ok := m.usageCache[accountID]
+	if !ok || !now.Before(entry.expiresAt) {
+		return false
+	}
+	u := entry.usage
+	if u.LimitReached {
+		return true
+	}
+	for _, w := range u.Quotas {
+		if w.RemainingPct < 5.0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *SIWCManager) selectPoolOnce(ctx context.Context, poolCfg PoolConfig, accounts []Account, model string, excludeIDs, tried map[string]bool, nowMs int64) (TokenInfo, error) {
 	type candidate struct {
-		acc Account
-		idx int
+		acc      Account
+		idx      int
+		lowQuota bool
 	}
 	var eligible []candidate
+	var healthy []candidate
 	totalUsable := 0
 	var earliestReset int64
 	var lastErr string
 	var lastStatus int
+	now := m.now()
 
 	m.poolMu.Lock()
 	for i, a := range accounts {
@@ -453,7 +480,15 @@ func (m *SIWCManager) selectPoolOnce(ctx context.Context, poolCfg PoolConfig, ac
 		if excludeIDs[a.ID] || tried[a.ID] {
 			continue
 		}
-		eligible = append(eligible, candidate{acc: a, idx: i})
+		lowQ := m.isCachedAccountLowQuota(a.ID, now)
+		c := candidate{acc: a, idx: i, lowQuota: lowQ}
+		eligible = append(eligible, c)
+		if !lowQ {
+			healthy = append(healthy, c)
+		}
+	}
+	if len(healthy) > 0 {
+		eligible = healthy
 	}
 
 	if len(eligible) == 0 {

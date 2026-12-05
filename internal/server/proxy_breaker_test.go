@@ -231,3 +231,63 @@ func TestHalfOpenProbeReleasedAfterStreamClientCancel(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 }
+
+func TestMultiKeyPoolFailoverWithinProvider(t *testing.T) {
+	var seenAuth []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		authHdr := r.Header.Get("Authorization")
+		seenAuth = append(seenAuth, authHdr)
+		if authHdr == "Bearer bad-key-1" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"rate limit"}}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"resp_ok","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok from key 2"}]}],"usage":{"input_tokens":10,"output_tokens":5}}`))
+	}))
+	defer upstream.Close()
+
+	store, err := config.NewStore(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	cfg := config.DefaultConfig()
+	cfg.Providers = []config.ProviderConfig{{
+		ID:          "meta-muse",
+		Name:        "Meta AI / Muse",
+		Enabled:     true,
+		API:         "openai-responses",
+		BaseURL:     upstream.URL + "/v1",
+		AuthType:    "bearer",
+		KeyStrategy: "fill-first",
+		Keys: []config.KeyEntry{
+			{ID: "k1", Label: "Key 1", APIKey: config.NewSecret("bad-key-1"), Enabled: true, Priority: 1},
+			{ID: "k2", Label: "Key 2", APIKey: config.NewSecret("good-key-2"), Enabled: true, Priority: 2},
+		},
+		Models: []config.ModelConfig{{ID: "muse-spark-1.3", Alias: "muse-spark-1.3", Enabled: true}},
+	}}
+	if err := store.Save(cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	srv := New(store, telemetry.NewStore(""))
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	body := `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`
+	resp, err := ts.Client().Post(ts.URL+"/v1beta/models/muse-spark-1.3:generateContent", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("POST: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(resp.Body)
+		t.Fatalf("expected 200 after key failover, got %d: %s", resp.StatusCode, string(raw))
+	}
+	if len(seenAuth) != 2 || seenAuth[0] != "Bearer bad-key-1" || seenAuth[1] != "Bearer good-key-2" {
+		t.Fatalf("unexpected auth sequence: %v", seenAuth)
+	}
+	if got := resp.Header.Get("X-BYOM-Key"); got != "k2" {
+		t.Fatalf("expected X-BYOM-Key=k2, got %q", got)
+	}
+}

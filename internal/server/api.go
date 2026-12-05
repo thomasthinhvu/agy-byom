@@ -125,6 +125,16 @@ func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 
 	chatgptAccounts, _ := s.siwc.List()
 	chatgptPool, _ := s.siwc.PoolConfig()
+	enabledChatGPT := 0
+	for _, a := range chatgptAccounts {
+		if !a.Disabled && a.Status != "reauth_required" {
+			enabledChatGPT++
+		}
+	}
+	var keyPools []auth.KeyStatus
+	if s.keyPool != nil {
+		keyPools = s.keyPool.Snapshot(cfg.Providers)
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"version":         "1.3.0",
@@ -137,6 +147,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 		"routing":         cfg.Routing,
 		"guardrails":      cfg.Guardrails,
 		"antigravity":     antigravity.GetSyncStatus(cfg),
+		"compliance":      config.EvaluateCompliance(cfg, enabledChatGPT),
+		"keyPools":        keyPools,
 		"chatgptAccounts": chatgptAccounts,
 		"chatgptPool":     chatgptPool,
 		"summary":         s.telemetry.Summary(60),
@@ -362,6 +374,11 @@ func (s *Server) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
 	}
 
 	endpoint := buildModelsListURL(prov.BaseURL)
+	if prov.APIKey.IsEmpty() {
+		if eff := prov.EffectiveKeys(); len(eff) > 0 {
+			prov.APIKey = eff[0].APIKey
+		}
+	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
@@ -471,6 +488,11 @@ func (s *Server) hydrateActionAuth(ctx context.Context, prov *config.ProviderCon
 	}
 	if (prov.API == "openai-compatible" || prov.API == "openai-responses") && prov.AuthType == "" {
 		prov.AuthType = "bearer"
+	}
+	if prov.APIKey.IsEmpty() {
+		if eff := prov.EffectiveKeys(); len(eff) > 0 {
+			prov.APIKey = eff[0].APIKey
+		}
 	}
 	return nil, nil
 }
@@ -1259,4 +1281,19 @@ func (s *Server) handleResetMetrics(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleResetBreaker(w http.ResponseWriter, _ *http.Request) {
 	s.guard.ResetAll()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleResetKeyCooldown(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ProviderID string `json:"providerId"`
+		KeyID      string `json:"keyId"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body)
+	if s.keyPool != nil {
+		s.keyPool.ResetCooldown(strings.TrimSpace(body.ProviderID), strings.TrimSpace(body.KeyID))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"keyPools": s.keyPool.Snapshot(s.store.Get().Providers),
+	})
 }

@@ -17,14 +17,16 @@ import (
 )
 
 type Server struct {
-	store      *config.Store
-	guard      *router.Guard
-	telemetry  *telemetry.Store
-	cloudCode  *cloudCodeClient
-	siwc       *auth.SIWCManager
-	httpClient *http.Client
-	startedAt  time.Time
-	mux        *http.ServeMux
+	store          *config.Store
+	guard          *router.Guard
+	telemetry      *telemetry.Store
+	cloudCode      *cloudCodeClient
+	siwc           *auth.SIWCManager
+	keyPool        *auth.KeyPool
+	httpClient     *http.Client
+	fastFailClient *http.Client
+	startedAt      time.Time
+	mux            *http.ServeMux
 }
 
 func New(store *config.Store, tel *telemetry.Store) *Server {
@@ -33,58 +35,76 @@ func New(store *config.Store, tel *telemetry.Store) *Server {
 	if headerTimeout <= 0 {
 		headerTimeout = 120 * time.Second
 	}
+	fastFailSec := cfg.Server.FastFailHeaderSec
+	if fastFailSec <= 0 {
+		fastFailSec = 20
+	}
+	fastFailTimeout := time.Duration(fastFailSec) * time.Second
+	if fastFailTimeout > headerTimeout {
+		fastFailTimeout = headerTimeout
+	}
 	s := &Server{
 		store:     store,
 		guard:     router.NewGuard(cfg.Guardrails),
 		telemetry: tel,
 		cloudCode: newCloudCodeClient(),
+		keyPool:   auth.NewKeyPool(),
 		startedAt: time.Now().UTC(),
 		mux:       http.NewServeMux(),
 	}
-	s.httpClient = &http.Client{
-		// Timeout=0 so long streaming responses are never killed mid-stream;
-		// ResponseHeaderTimeout guards stalled upstreams before first byte.
-		Timeout: 0,
-		Transport: &http.Transport{
-			MaxIdleConns:          32,
-			MaxIdleConnsPerHost:   16,
-			IdleConnTimeout:       90 * time.Second,
-			ResponseHeaderTimeout: headerTimeout,
-		},
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 3 {
-				return errors.New("stopped after 3 redirects")
-			}
-			if req.URL == nil {
-				return errors.New("redirect missing target URL")
-			}
-			allowLAN := s.store.Get().Server.AllowInsecureLAN
-			if err := config.ValidateUpstreamURL(req.URL.String(), allowLAN); err != nil {
-				return fmt.Errorf("blocked unsafe redirect target %q: %w", req.URL.Host, err)
-			}
-			if len(via) > 0 && via[0].URL != nil {
-				// Prevent remote upstreams from pivoting via redirect into loopback/private hosts
-				if !isLoopbackHostname(via[0].URL.Hostname()) && (isLoopbackHostname(req.URL.Hostname()) || isPrivateOrLocalHostname(req.URL.Hostname())) {
-					return fmt.Errorf("blocked cross-boundary redirect to local address %q", req.URL.Hostname())
+	makeClient := func(hdrTimeout time.Duration) *http.Client {
+		return &http.Client{
+			// Timeout=0 so long streaming responses are never killed mid-stream;
+			// ResponseHeaderTimeout guards stalled upstreams before first byte.
+			Timeout: 0,
+			Transport: &http.Transport{
+				MaxIdleConns:          32,
+				MaxIdleConnsPerHost:   16,
+				IdleConnTimeout:       90 * time.Second,
+				ResponseHeaderTimeout: hdrTimeout,
+			},
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= 3 {
+					return errors.New("stopped after 3 redirects")
 				}
-				if !strings.EqualFold(via[0].URL.Host, req.URL.Host) {
-					req.Header.Del("Authorization")
-					req.Header.Del("x-api-key")
-					req.Header.Del("Cookie")
-					for k := range req.Header {
-						lk := strings.ToLower(k)
-						if strings.Contains(lk, "key") || strings.Contains(lk, "token") || strings.Contains(lk, "auth") || strings.Contains(lk, "secret") {
-							req.Header.Del(k)
+				if req.URL == nil {
+					return errors.New("redirect missing target URL")
+				}
+				allowLAN := s.store.Get().Server.AllowInsecureLAN
+				if err := config.ValidateUpstreamURL(req.URL.String(), allowLAN); err != nil {
+					return fmt.Errorf("blocked unsafe redirect target %q: %w", req.URL.Host, err)
+				}
+				if len(via) > 0 && via[0].URL != nil {
+					// Prevent remote upstreams from pivoting via redirect into loopback/private hosts
+					if !isLoopbackHostname(via[0].URL.Hostname()) && (isLoopbackHostname(req.URL.Hostname()) || isPrivateOrLocalHostname(req.URL.Hostname())) {
+						return fmt.Errorf("blocked cross-boundary redirect to local address %q", req.URL.Hostname())
+					}
+					if !strings.EqualFold(via[0].URL.Host, req.URL.Host) {
+						req.Header.Del("Authorization")
+						req.Header.Del("x-api-key")
+						req.Header.Del("Cookie")
+						for k := range req.Header {
+							lk := strings.ToLower(k)
+							if strings.Contains(lk, "key") || strings.Contains(lk, "token") || strings.Contains(lk, "auth") || strings.Contains(lk, "secret") {
+								req.Header.Del(k)
+							}
 						}
 					}
 				}
-			}
-			return nil
-		},
+				return nil
+			},
+		}
 	}
+	s.httpClient = makeClient(headerTimeout)
+	s.fastFailClient = makeClient(fastFailTimeout)
 
 	store.OnChange(func(next config.Config) {
 		s.guard.UpdateConfig(next.Guardrails)
+		if next.Server.FastFailHeaderSec > 0 {
+			if tr, ok := s.fastFailClient.Transport.(*http.Transport); ok {
+				tr.ResponseHeaderTimeout = time.Duration(next.Server.FastFailHeaderSec) * time.Second
+			}
+		}
 	})
 
 	accountsPath := auth.DefaultChatGPTAccountsPath(filepath.Dir(store.Path()))
@@ -164,6 +184,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/events", s.protectAdminAPI(requireMethod(http.MethodGet, s.handleLiveEvents)))
 	s.mux.HandleFunc("/api/v1/metrics/reset", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleResetMetrics)))
 	s.mux.HandleFunc("/api/v1/breaker/reset", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleResetBreaker)))
+	s.mux.HandleFunc("/api/v1/keys/reset-cooldown", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleResetKeyCooldown)))
 
 	// Gemini wire proxy endpoints
 	s.mux.HandleFunc("/v1beta/", s.handleGeminiProxy)

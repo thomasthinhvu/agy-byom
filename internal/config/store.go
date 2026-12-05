@@ -12,20 +12,31 @@ import (
 	"time"
 )
 
+type persistedKeyEntry struct {
+	ID        string `json:"id"`
+	Label     string `json:"label,omitempty"`
+	APIKeyRaw string `json:"apiKey"`
+	Enabled   bool   `json:"enabled"`
+	Priority  int    `json:"priority,omitempty"`
+}
+
 // persistedProvider mirrors ProviderConfig but writes raw API keys explicitly
 // ONLY when persisting to the 0600 config vault file on disk.
 type persistedProvider struct {
-	ID            string            `json:"id"`
-	Name          string            `json:"name"`
-	Enabled       bool              `json:"enabled"`
-	API           string            `json:"api"`
-	BaseURL       string            `json:"baseUrl"`
-	AuthType      string            `json:"auth"`
-	APIKeyRaw     string            `json:"apiKey"`
-	AccountID     string            `json:"accountId,omitempty"`
-	CustomHeaders map[string]string `json:"customHeaders,omitempty"`
-	Source        string            `json:"source,omitempty"`
-	Models        []ModelConfig     `json:"models"`
+	ID              string              `json:"id"`
+	Name            string              `json:"name"`
+	Enabled         bool                `json:"enabled"`
+	API             string              `json:"api"`
+	BaseURL         string              `json:"baseUrl"`
+	AuthType        string              `json:"auth"`
+	APIKeyRaw       string              `json:"apiKey"`
+	Keys            []persistedKeyEntry `json:"keys,omitempty"`
+	KeyStrategy     string              `json:"keyStrategy,omitempty"`
+	DailyRequestCap int                 `json:"dailyRequestCap,omitempty"`
+	AccountID       string              `json:"accountId,omitempty"`
+	CustomHeaders   map[string]string   `json:"customHeaders,omitempty"`
+	Source          string              `json:"source,omitempty"`
+	Models          []ModelConfig       `json:"models"`
 }
 
 type persistedConfig struct {
@@ -181,10 +192,18 @@ func (s *Store) UpdateFromAPI(incoming Config) (Config, error) {
 
 	current := s.Get()
 	existingSecrets := make(map[string]SecretString, len(current.Providers))
+	existingPoolKeys := make(map[string]map[string]SecretString, len(current.Providers))
 	existingHeaders := make(map[string]map[string]string, len(current.Providers))
 	for _, p := range current.Providers {
 		existingSecrets[p.ID] = p.APIKey
 		existingHeaders[p.ID] = p.CustomHeaders
+		if len(p.Keys) > 0 {
+			km := make(map[string]SecretString, len(p.Keys))
+			for _, k := range p.Keys {
+				km[k.ID] = k.APIKey
+			}
+			existingPoolKeys[p.ID] = km
+		}
 	}
 
 	for i := range incoming.Providers {
@@ -195,6 +214,20 @@ func (s *Store) UpdateFromAPI(incoming Config) (Config, error) {
 				p.APIKey = prev
 			} else if strings.Contains(raw, "••••") || raw == "[REDACTED]" {
 				return Config{}, fmt.Errorf("provider %q: masked placeholder cannot be used as a new apiKey", p.ID)
+			}
+		}
+		if len(p.Keys) > 0 {
+			prevKeys := existingPoolKeys[p.ID]
+			for ki := range p.Keys {
+				k := &p.Keys[ki]
+				kraw := k.APIKey.Expose()
+				if kraw == "" || strings.Contains(kraw, "••••") || kraw == "[REDACTED]" {
+					if prev, ok := prevKeys[k.ID]; ok {
+						k.APIKey = prev
+					} else if strings.Contains(kraw, "••••") || kraw == "[REDACTED]" {
+						return Config{}, fmt.Errorf("provider %q key %q: masked placeholder cannot be used as a new apiKey", p.ID, k.ID)
+					}
+				}
 			}
 		}
 		if len(p.CustomHeaders) > 0 {
@@ -309,18 +342,34 @@ func rejectSymlink(path string) error {
 func toPersisted(cfg Config) persistedConfig {
 	providers := make([]persistedProvider, len(cfg.Providers))
 	for i, p := range cfg.Providers {
+		var pKeys []persistedKeyEntry
+		if len(p.Keys) > 0 {
+			pKeys = make([]persistedKeyEntry, len(p.Keys))
+			for ki, k := range p.Keys {
+				pKeys[ki] = persistedKeyEntry{
+					ID:        k.ID,
+					Label:     k.Label,
+					APIKeyRaw: k.APIKey.Expose(),
+					Enabled:   k.Enabled,
+					Priority:  k.Priority,
+				}
+			}
+		}
 		providers[i] = persistedProvider{
-			ID:            p.ID,
-			Name:          p.Name,
-			Enabled:       p.Enabled,
-			API:           p.API,
-			BaseURL:       p.BaseURL,
-			AuthType:      p.AuthType,
-			APIKeyRaw:     p.APIKey.Expose(),
-			AccountID:     p.AccountID,
-			CustomHeaders: cloneMap(p.CustomHeaders),
-			Source:        p.Source,
-			Models:        append([]ModelConfig{}, p.Models...),
+			ID:              p.ID,
+			Name:            p.Name,
+			Enabled:         p.Enabled,
+			API:             p.API,
+			BaseURL:         p.BaseURL,
+			AuthType:        p.AuthType,
+			APIKeyRaw:       p.APIKey.Expose(),
+			Keys:            pKeys,
+			KeyStrategy:     p.KeyStrategy,
+			DailyRequestCap: p.DailyRequestCap,
+			AccountID:       p.AccountID,
+			CustomHeaders:   cloneMap(p.CustomHeaders),
+			Source:          p.Source,
+			Models:          append([]ModelConfig{}, p.Models...),
 		}
 	}
 	return persistedConfig{
@@ -337,18 +386,34 @@ func toPersisted(cfg Config) persistedConfig {
 func fromPersisted(pc persistedConfig) Config {
 	providers := make([]ProviderConfig, len(pc.Providers))
 	for i, p := range pc.Providers {
+		var keys []KeyEntry
+		if len(p.Keys) > 0 {
+			keys = make([]KeyEntry, len(p.Keys))
+			for ki, k := range p.Keys {
+				keys[ki] = KeyEntry{
+					ID:       k.ID,
+					Label:    k.Label,
+					APIKey:   NewSecret(k.APIKeyRaw),
+					Enabled:  k.Enabled,
+					Priority: k.Priority,
+				}
+			}
+		}
 		providers[i] = ProviderConfig{
-			ID:            p.ID,
-			Name:          p.Name,
-			Enabled:       p.Enabled,
-			API:           p.API,
-			BaseURL:       p.BaseURL,
-			AuthType:      p.AuthType,
-			APIKey:        NewSecret(p.APIKeyRaw),
-			AccountID:     p.AccountID,
-			CustomHeaders: cloneMap(p.CustomHeaders),
-			Source:        p.Source,
-			Models:        append([]ModelConfig{}, p.Models...),
+			ID:              p.ID,
+			Name:            p.Name,
+			Enabled:         p.Enabled,
+			API:             p.API,
+			BaseURL:         p.BaseURL,
+			AuthType:        p.AuthType,
+			APIKey:          NewSecret(p.APIKeyRaw),
+			Keys:            keys,
+			KeyStrategy:     p.KeyStrategy,
+			DailyRequestCap: p.DailyRequestCap,
+			AccountID:       p.AccountID,
+			CustomHeaders:   cloneMap(p.CustomHeaders),
+			Source:          p.Source,
+			Models:          append([]ModelConfig{}, p.Models...),
 		}
 	}
 	return Config{
@@ -381,6 +446,9 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.Server.UpstreamTimeout == 0 {
 		cfg.Server.UpstreamTimeout = def.Server.UpstreamTimeout
+	}
+	if cfg.Server.FastFailHeaderSec == 0 {
+		cfg.Server.FastFailHeaderSec = def.Server.FastFailHeaderSec
 	}
 	if cfg.Routing.TierMap == nil {
 		cfg.Routing.TierMap = map[string]string{}
@@ -440,6 +508,9 @@ func cloneConfig(cfg Config) Config {
 	for i, p := range cfg.Providers {
 		cp := p
 		cp.CustomHeaders = cloneMap(p.CustomHeaders)
+		if len(p.Keys) > 0 {
+			cp.Keys = append([]KeyEntry{}, p.Keys...)
+		}
 		cp.Models = make([]ModelConfig, len(p.Models))
 		for j, m := range p.Models {
 			cm := m

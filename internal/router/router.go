@@ -2,11 +2,24 @@ package router
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"agy-byom/internal/config"
 	"agy-byom/internal/protocol"
 )
+
+// ModelPerf carries lightweight runtime performance metrics for smart routing.
+type ModelPerf struct {
+	Requests  int64
+	Errors    int64
+	AvgTTFTMs int64
+}
+
+// MetricsLookup provides optional telemetry stats to rank fallback candidates.
+type MetricsLookup interface {
+	ModelPerf(modelRef string) (ModelPerf, bool)
+}
 
 type ResolvedTarget struct {
 	Provider       config.ProviderConfig
@@ -25,6 +38,12 @@ type Plan struct {
 // Gemini request based on requested model ID, tier map, background guard,
 // multimodal requirements, and live circuit-breaker health.
 func Resolve(cfg config.Config, requestedModel string, sig protocol.RequestSignals, guard *Guard) (Plan, error) {
+	return ResolveWithMetrics(cfg, requestedModel, sig, guard, nil)
+}
+
+// ResolveWithMetrics computes the routing plan using optional live telemetry
+// metrics, context-window guard, and virtual hot-swap slots.
+func ResolveWithMetrics(cfg config.Config, requestedModel string, sig protocol.RequestSignals, guard *Guard, metrics MetricsLookup) (Plan, error) {
 	reqClean := cleanRequestedModel(requestedModel, cfg.Antigravity.ModelPrefix)
 
 	// Build catalog index
@@ -45,6 +64,13 @@ func Resolve(cfg config.Config, requestedModel string, sig protocol.RequestSigna
 				t.EffortOverride = "minimal"
 			}
 			primary = &t
+		}
+	}
+
+	// 1b. Virtual hot-swap slots (byom-auto, byom-fast, byom-reasoning)
+	if primary == nil {
+		if vt, ok := resolveVirtualSlot(cfg, catalog, reqClean); ok {
+			primary = &vt
 		}
 	}
 
@@ -147,10 +173,24 @@ func Resolve(cfg config.Config, requestedModel string, sig protocol.RequestSigna
 		}
 	}
 
+	// 5b. Context-window guard: reserve ~15% headroom for output tokens; if the
+	// chosen model's ContextWindow is smaller than requiredCtx, escalate to a
+	// compatible larger-context model (e.g., 1M Muse Spark or Gemini Pro).
+	requiredCtx := 0
+	if sig.ApproxInputTokens > 0 {
+		requiredCtx = int(float64(sig.ApproxInputTokens) * 1.15)
+	}
+	if requiredCtx > 0 && primary.Model.ContextWindow > 0 && primary.Model.ContextWindow < requiredCtx {
+		if esc, ok := findLargerContextTarget(cfg, sig, *primary, requiredCtx, guard); ok {
+			primary = &esc
+		}
+	}
+
 	// 6. Build fallback list
 	var fallbacks []ResolvedTarget
 	if cfg.Routing.FallbackEnabled {
 		seen := map[string]bool{primary.Ref: true}
+		var ctxFilteredOut []ResolvedTarget
 		for _, ref := range cfg.Routing.FallbackOrder {
 			if target, ok := lookupTarget(catalog, ref); ok && !seen[target.Ref] {
 				if sig.HasVideo && !target.Model.SupportsMedia("video") {
@@ -161,10 +201,16 @@ func Resolve(cfg config.Config, requestedModel string, sig protocol.RequestSigna
 				}
 				seen[target.Ref] = true
 				target.Reason = "fallback"
+				if requiredCtx > 0 && target.Model.ContextWindow > 0 && target.Model.ContextWindow < requiredCtx {
+					ctxFilteredOut = append(ctxFilteredOut, target)
+					continue
+				}
 				fallbacks = append(fallbacks, target)
 			}
 		}
-		// Add any remaining enabled models not already in fallback order
+		// Add any remaining enabled models not already in fallback order, ranked by
+		// breaker health, capability match, priority, and live telemetry performance.
+		var dynamicPool []ResolvedTarget
 		for _, p := range cfg.Providers {
 			if !p.Enabled {
 				continue
@@ -184,13 +230,28 @@ func Resolve(cfg config.Config, requestedModel string, sig protocol.RequestSigna
 					continue
 				}
 				seen[ref] = true
-				fallbacks = append(fallbacks, ResolvedTarget{
+				cand := ResolvedTarget{
 					Provider: p,
 					Model:    m,
 					Ref:      ref,
 					Reason:   "fallback",
-				})
+				}
+				if requiredCtx > 0 && m.ContextWindow > 0 && m.ContextWindow < requiredCtx {
+					ctxFilteredOut = append(ctxFilteredOut, cand)
+					continue
+				}
+				dynamicPool = append(dynamicPool, cand)
 			}
+		}
+		if len(dynamicPool) > 1 {
+			sortFallbackCandidates(dynamicPool, *primary, guard, metrics)
+		}
+		fallbacks = append(fallbacks, dynamicPool...)
+		if len(fallbacks) == 0 && len(ctxFilteredOut) > 0 {
+			sort.SliceStable(ctxFilteredOut, func(i, j int) bool {
+				return ctxFilteredOut[i].Model.ContextWindow > ctxFilteredOut[j].Model.ContextWindow
+			})
+			fallbacks = append(fallbacks, ctxFilteredOut...)
 		}
 	}
 
@@ -317,4 +378,149 @@ func isBackgroundUtilityRequest(reqModel string, sig protocol.RequestSignals) bo
 		}
 	}
 	return false
+}
+
+func resolveVirtualSlot(cfg config.Config, catalog map[string]ResolvedTarget, reqClean string) (ResolvedTarget, bool) {
+	switch strings.ToLower(strings.TrimSpace(reqClean)) {
+	case "byom-auto":
+		if t, ok := lookupTarget(catalog, cfg.Routing.DefaultModel); ok {
+			t.Reason = "virtual:auto"
+			return t, true
+		}
+	case "byom-fast":
+		if t, ok := lookupTarget(catalog, cfg.Routing.TierMap["flash"]); ok {
+			t.Reason = "virtual:fast"
+			return t, true
+		}
+		if t, ok := lookupTarget(catalog, cfg.Routing.BackgroundModel); ok {
+			t.Reason = "virtual:fast"
+			return t, true
+		}
+	case "byom-reasoning":
+		if t, ok := lookupTarget(catalog, cfg.Routing.TierMap["pro"]); ok {
+			t.Reason = "virtual:reasoning"
+			return t, true
+		}
+		for _, p := range cfg.Providers {
+			if !p.Enabled {
+				continue
+			}
+			for _, m := range p.Models {
+				if m.Enabled && m.Reasoning {
+					if t, ok := lookupTarget(catalog, p.ID+"/"+m.ID); ok {
+						t.Reason = "virtual:reasoning"
+						return t, true
+					}
+				}
+			}
+		}
+	}
+	return ResolvedTarget{}, false
+}
+
+func findLargerContextTarget(cfg config.Config, sig protocol.RequestSignals, primary ResolvedTarget, requiredCtx int, guard *Guard) (ResolvedTarget, bool) {
+	var candidates []ResolvedTarget
+	for _, p := range cfg.Providers {
+		if !p.Enabled {
+			continue
+		}
+		for _, m := range p.Models {
+			if !m.Enabled || m.ContextWindow < requiredCtx {
+				continue
+			}
+			if sig.HasImage && !m.SupportsMedia("image") {
+				continue
+			}
+			if sig.HasVideo && !m.SupportsMedia("video") {
+				continue
+			}
+			if sig.HasTools && !m.SupportsTools {
+				continue
+			}
+			candidates = append(candidates, ResolvedTarget{
+				Provider: p,
+				Model:    m,
+				Ref:      p.ID + "/" + m.ID,
+				Reason:   "context-escalation",
+			})
+		}
+	}
+	if len(candidates) == 0 {
+		return ResolvedTarget{}, false
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		a, b := candidates[i], candidates[j]
+		if guard != nil {
+			ha, hb := guard.AllowProvider(a.Provider.ID), guard.AllowProvider(b.Provider.ID)
+			if ha != hb {
+				return ha
+			}
+		}
+		if a.Model.Reasoning != b.Model.Reasoning {
+			return a.Model.Reasoning == primary.Model.Reasoning
+		}
+		if a.Model.ContextWindow != b.Model.ContextWindow {
+			return a.Model.ContextWindow > b.Model.ContextWindow
+		}
+		return effModelPriority(a.Model.Priority) < effModelPriority(b.Model.Priority)
+	})
+	return candidates[0], true
+}
+
+func effModelPriority(p int) int {
+	if p <= 0 {
+		return 100
+	}
+	return p
+}
+
+func sortFallbackCandidates(cands []ResolvedTarget, primary ResolvedTarget, guard *Guard, metrics MetricsLookup) {
+	type perfCache struct {
+		ok      bool
+		errRate float64
+		ttft    int64
+	}
+	perfFor := func(ref string) perfCache {
+		if metrics == nil {
+			return perfCache{}
+		}
+		p, ok := metrics.ModelPerf(ref)
+		if !ok || p.Requests < 3 {
+			return perfCache{}
+		}
+		return perfCache{
+			ok:      true,
+			errRate: float64(p.Errors) / float64(p.Requests),
+			ttft:    p.AvgTTFTMs,
+		}
+	}
+
+	sort.SliceStable(cands, func(i, j int) bool {
+		a, b := cands[i], cands[j]
+		if guard != nil {
+			ha, hb := guard.AllowProvider(a.Provider.ID), guard.AllowProvider(b.Provider.ID)
+			if ha != hb {
+				return ha
+			}
+		}
+		aMatch := a.Model.SupportsTools == primary.Model.SupportsTools && a.Model.Reasoning == primary.Model.Reasoning
+		bMatch := b.Model.SupportsTools == primary.Model.SupportsTools && b.Model.Reasoning == primary.Model.Reasoning
+		if aMatch != bMatch {
+			return aMatch
+		}
+		pa, pb := effModelPriority(a.Model.Priority), effModelPriority(b.Model.Priority)
+		if pa != pb {
+			return pa < pb
+		}
+		ma, mb := perfFor(a.Ref), perfFor(b.Ref)
+		if ma.ok && mb.ok {
+			if ma.errRate != mb.errRate {
+				return ma.errRate < mb.errRate
+			}
+			if ma.ttft > 0 && mb.ttft > 0 && ma.ttft != mb.ttft {
+				return ma.ttft < mb.ttft
+			}
+		}
+		return false
+	})
 }
