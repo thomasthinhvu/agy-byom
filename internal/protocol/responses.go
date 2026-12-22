@@ -139,6 +139,7 @@ type ResponsesOptions struct {
 	Subscription     bool // ChatGPT subscription (siwc): leading developer message, no max_output_tokens
 	CodexBackend     bool // ChatGPT Codex backend: stream-only, typed message items, strict schema validation
 	ClampToSupported bool // Clamp non-direct fallback efforts to the model's declared capabilities
+	AllowMaxEffort   bool // Preserve "max" reasoning effort (e.g., Meta Model API)
 }
 
 type responsesReplaySig struct {
@@ -511,7 +512,7 @@ func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesReq
 		if effort != "" && !strings.EqualFold(effort, "off") {
 			if opts.CodexBackend {
 				effort = clampEffort(effort, codexSupportedEfforts(opts.Model.Thinking.Efforts))
-			} else if opts.OfficialOpenAI {
+			} else if opts.OfficialOpenAI && !opts.AllowMaxEffort {
 				effort = clampEffort(effort, officialOpenAIResponsesEfforts(opts.Model.Thinking.Efforts))
 			} else if opts.ClampToSupported {
 				effort = clampEffort(effort, responsesSupportedEfforts(opts.Model.Thinking.Efforts))

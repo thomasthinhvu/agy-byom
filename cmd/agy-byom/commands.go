@@ -276,6 +276,9 @@ func cmdAddProvider(args []string) error {
 	fail := func(err error) error { return transferCLIError(*jsonOut, err) }
 
 	presetKey := strings.ToLower(strings.TrimSpace(*presetFlag))
+	if presetKey == "muse" || presetKey == "meta-muse" {
+		presetKey = "meta"
+	}
 	p, hasPreset := config.ProviderPresets()[presetKey]
 	if presetKey != "" && !hasPreset {
 		return fail(fmt.Errorf("unknown preset %q (see /api/v1/presets for available providers)", *presetFlag))

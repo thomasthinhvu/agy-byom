@@ -202,15 +202,55 @@ func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		var attempt upstreamAttempt
 		if callErr == nil {
-			switch target.Provider.API {
-			case "openai-compatible":
-				statusCode, ttftMs, usage, callErr = s.executeOpenAITarget(r.Context(), w, cfg, attemptReq, target, isStream, wantSSE, &attempt.effort, approxIn)
-			case "openai-responses":
-				statusCode, ttftMs, usage, accountID, callErr = s.executeResponsesAttempt(r.Context(), w, cfg, attemptReq, target, isStream, wantSSE, &attempt, approxIn)
-			case "kiro":
-				statusCode, ttftMs, usage, callErr = s.executeKiroTarget(r.Context(), w, attemptReq, target, isStream, wantSSE, &attempt.effort, approxIn)
-			default:
-				statusCode, ttftMs, usage, callErr = s.executeAnthropicTarget(r.Context(), w, cfg, attemptReq, target, isStream, wantSSE, &attempt.effort, approxIn)
+			effKeys := target.Provider.EffectiveKeys()
+			useKeyPool := s.keyPool != nil && target.Provider.API != "kiro" && target.Provider.AuthType != "none" && target.Provider.AuthType != "chatgpt-oauth" && len(effKeys) > 0
+			if !useKeyPool {
+				switch target.Provider.API {
+				case "openai-compatible":
+					statusCode, ttftMs, usage, callErr = s.executeOpenAITarget(r.Context(), w, cfg, attemptReq, target, isStream, wantSSE, &attempt.effort, approxIn)
+				case "openai-responses":
+					statusCode, ttftMs, usage, accountID, callErr = s.executeResponsesAttempt(r.Context(), w, cfg, attemptReq, target, isStream, wantSSE, &attempt, approxIn)
+				case "kiro":
+					statusCode, ttftMs, usage, callErr = s.executeKiroTarget(r.Context(), w, attemptReq, target, isStream, wantSSE, &attempt.effort, approxIn)
+				default:
+					statusCode, ttftMs, usage, callErr = s.executeAnthropicTarget(r.Context(), w, cfg, attemptReq, target, isStream, wantSSE, &attempt.effort, approxIn)
+				}
+			} else {
+				excludeKeys := make(map[string]bool)
+				for kTry := 0; kTry < len(effKeys); kTry++ {
+					sel, kerr := s.keyPool.SelectKey(target.Provider, excludeKeys)
+					if kerr != nil {
+						if len(excludeKeys) == 0 {
+							statusCode, callErr = http.StatusTooManyRequests, kerr
+						}
+						break
+					}
+					tCopy := target
+					tCopy.Provider.APIKey = config.NewSecret(sel.APIKey)
+					switch tCopy.Provider.API {
+					case "openai-compatible":
+						statusCode, ttftMs, usage, callErr = s.executeOpenAITarget(r.Context(), w, cfg, attemptReq, tCopy, isStream, wantSSE, &attempt.effort, approxIn)
+					case "openai-responses":
+						statusCode, ttftMs, usage, _, callErr = s.executeResponsesAttempt(r.Context(), w, cfg, attemptReq, tCopy, isStream, wantSSE, &attempt, approxIn)
+					default:
+						statusCode, ttftMs, usage, callErr = s.executeAnthropicTarget(r.Context(), w, cfg, attemptReq, tCopy, isStream, wantSSE, &attempt.effort, approxIn)
+					}
+					if callErr == nil {
+						s.keyPool.MarkSuccess(target.Provider.ID, sel.ID)
+						accountID = sel.ID
+						break
+					}
+					if errors.Is(callErr, errStreamCommitted) || r.Context().Err() != nil {
+						accountID = sel.ID
+						break
+					}
+					if !s.keyPool.MarkFailure(target.Provider.ID, sel.ID, statusCode, []byte(callErr.Error()), "") {
+						accountID = sel.ID
+						break
+					}
+					accountID = sel.ID
+					excludeKeys[sel.ID] = true
+				}
 			}
 		}
 		latencyMs := time.Since(start).Milliseconds()
@@ -908,6 +948,18 @@ func isOfficialOpenAIBase(baseURL string) bool {
 	return strings.EqualFold(u.Host, "api.openai.com")
 }
 
+func isMetaModelAPIBase(baseURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Host, "api.meta.ai")
+}
+
+func supportsResponsesNativeFeatures(baseURL string) bool {
+	return isOfficialOpenAIBase(baseURL) || isMetaModelAPIBase(baseURL)
+}
+
 func isOfficialAnthropicBase(baseURL string) bool {
 	u, err := url.Parse(strings.TrimSpace(baseURL))
 	if err != nil {
@@ -1072,7 +1124,8 @@ func (s *Server) executeResponsesOnce(
 	if err != nil {
 		return http.StatusBadRequest, 0, protocol.UsageSnapshot{}, err
 	}
-	officialOpenAI := isSIWC || isOfficialOpenAIBase(baseURL)
+	allowMaxEffort := isMetaModelAPIBase(baseURL)
+	officialOpenAI := isSIWC || supportsResponsesNativeFeatures(baseURL)
 	subagentMode := ""
 	if cfg.Routing.SubagentRoutingActive() {
 		subagentMode = router.NormalizeSubagentMode(target.SubagentMode)
@@ -1106,6 +1159,7 @@ func (s *Server) executeResponsesOnce(
 		Subscription:     isSIWC && !isCodex,
 		CodexBackend:     isCodex,
 		ClampToSupported: shouldClampResponsesEffort(target.Reason),
+		AllowMaxEffort:   allowMaxEffort,
 	})
 	if err != nil {
 		return http.StatusBadRequest, 0, protocol.UsageSnapshot{}, err
@@ -1382,8 +1436,13 @@ func applyProviderAuth(req *http.Request, p config.ProviderConfig) {
 }
 
 func redactProviderSecrets(input string, p config.ProviderConfig) string {
-	secrets := make([]config.SecretString, 0, 1+len(p.CustomHeaders))
+	secrets := make([]config.SecretString, 0, 1+len(p.Keys)+len(p.CustomHeaders))
 	secrets = append(secrets, p.APIKey)
+	for _, k := range p.Keys {
+		if !k.APIKey.IsEmpty() {
+			secrets = append(secrets, k.APIKey)
+		}
+	}
 	for _, v := range p.CustomHeaders {
 		if len(strings.TrimSpace(v)) >= 6 {
 			secrets = append(secrets, config.NewSecret(v))

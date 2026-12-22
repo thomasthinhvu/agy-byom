@@ -229,9 +229,35 @@ func sanitizeCloudCodeValue(value any) bool {
 	return modified
 }
 
+func (c *cloudCodeClient) isTestOverride(base string) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	b := strings.TrimRight(base, "/")
+	if c.overrideURL != "" && strings.TrimRight(c.overrideURL, "/") == b {
+		return true
+	}
+	if c.aiCodeOverride != "" && strings.TrimRight(c.aiCodeOverride, "/") == b {
+		return true
+	}
+	return false
+}
+
+func isAllowedGoogleUpstream(rawBase string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawBase))
+	if err != nil {
+		return false
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "googleapis.com" || strings.HasSuffix(host, ".googleapis.com")
+}
+
 func (s *Server) handleCloudCode(w http.ResponseWriter, r *http.Request) {
 	upstreams := s.cloudCode.upstreams()
-	if r.Method == http.MethodPost {
+	cfg := s.store.Get()
+	if r.Method == http.MethodPost && cfg.Antigravity.ShouldProxyCloudCode() {
 		switch r.URL.Path {
 		case "/v1internal:fetchAvailableModels":
 			rec := &statusCapture{ResponseWriter: w}
@@ -255,7 +281,8 @@ func (s *Server) handleCloudCode(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAICode(w http.ResponseWriter, r *http.Request) {
 	upstreams := s.cloudCode.aiCodeUpstreams()
-	if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, ":fetchConfig") {
+	cfg := s.store.Get()
+	if r.Method == http.MethodGet && cfg.Antigravity.ShouldProxyCloudCode() && strings.HasSuffix(r.URL.Path, ":fetchConfig") {
 		s.proxyUpstreamAndMutateJSON(w, r, upstreams, false, func(doc map[string]any, cfg config.Config) {
 			injectOrchestratorRolesIntoAICodeConfig(doc, cfg, s.cloudCode.getCatalogSnapshot())
 		})
@@ -378,6 +405,9 @@ func (s *Server) doUpstreamRequest(r *http.Request, upstreams []string, body []b
 	var lastErr error
 
 	for idx, base := range upstreams {
+		if !s.cloudCode.isTestOverride(base) && !isAllowedGoogleUpstream(base) {
+			return nil, "", fmt.Errorf("blocked non-googleapis Cloud Code upstream %q", base)
+		}
 		targetURL := base + r.URL.RequestURI()
 		var bodyReader io.Reader
 		if len(body) > 0 {

@@ -641,6 +641,14 @@ func cmdDoctor(args []string) error {
 		warnings = append(warnings, configPathMismatch)
 	}
 
+	enabledChatGPT := 0
+	for _, a := range chatgptAccounts {
+		if !a.Disabled && a.Status != "reauth_required" {
+			enabledChatGPT++
+		}
+	}
+	compliance := config.EvaluateCompliance(cfg, enabledChatGPT)
+
 	if *jsonOut {
 		out := map[string]any{
 			"version":           version.Version,
@@ -650,6 +658,7 @@ func cmdDoctor(args []string) error {
 			"providers":         len(cfg.Providers),
 			"validationOk":      valErr == nil,
 			"antigravity":       st,
+			"compliance":        compliance,
 			"plugin":            plugin,
 			"chatgptAccounts":   chatgptAccounts,
 			"trustStore":        trust,
@@ -699,6 +708,11 @@ func cmdDoctor(args []string) error {
 	}
 	fmt.Printf("[Antigravity Plugin] %s\n", plugin.Summary())
 	fmt.Printf("[ChatGPT OAuth]    %d account(s) saved\n", len(chatgptAccounts))
+	fmt.Printf("[Compliance Audit] level=%s (strictGoogle=%v, cloudCodeProxy=%v, chatgptOAuth=%v)\n",
+		compliance.Level, compliance.StrictGoogleMode, compliance.CloudCodeProxyEnabled, compliance.ChatGPTOAuthActive)
+	for _, cw := range compliance.Warnings {
+		fmt.Printf("  ! %s\n", cw)
+	}
 	fmt.Printf("[Antigravity App]  %s (inSync=%v, synced=%d, pending=%d)\n", st.SettingsPath, st.InSync, len(st.SyncedKeys), len(st.PendingKeys))
 	fmt.Printf("[Antigravity Hub]  %s (inSync=%v, synced=%d, pending=%d)\n", st.Hub.SettingsPath, st.Hub.InSync, len(st.Hub.SyncedKeys), len(st.Hub.PendingKeys))
 	if st.IDE.Installed {

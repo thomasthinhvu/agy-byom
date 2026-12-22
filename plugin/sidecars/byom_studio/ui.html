@@ -1716,6 +1716,7 @@
             <option value="together">Together AI</option>
             <option value="fireworks">Fireworks AI</option>
             <option value="gemini">Google AI Studio</option>
+            <option value="meta">Meta AI / Muse (api.meta.ai/v1)</option>
             <option value="qwen">Qwen / DashScope</option>
             <option value="zai">Z.ai / GLM</option>
             <option value="kimi">Moonshot / Kimi</option>
@@ -1944,6 +1945,10 @@
         <div class="toggle-row">
           <div><div class="toggle-label" data-i18n="routing.orch_unlock_label">Unlock Orchestrator mode (free tiers)</div><div class="mut" data-i18n="routing.orch_unlock_desc">Injects the tier-gated Orchestrator selector so accounts whose catalog lacks it can run Orchestrator/Executor on BYOM models, defaulting both slots to your BYOM models. Restart Antigravity after applying.</div></div>
           <label class="switch"><input type="checkbox" id="agy-unlock-orch" aria-label="Unlock Orchestrator mode" data-i18n-aria-label="routing.orch_unlock_label" /><span class="switch-track" aria-hidden="true"></span></label>
+        </div>
+        <div class="toggle-row">
+          <div><div class="toggle-label">Strict Google Compliance (skip Cloud Code proxy)</div><div class="mut">Routes 100% of Google Cloud Code traffic directly to Google without local proxying (disables <code>jetski.cloudCodeUrl</code>, <code>CLOUD_CODE_URL</code>, and <code>disableOneLS</code>). BYOM models use custom <code>gemini-api://</code> entries only. Restart Antigravity after applying.</div></div>
+          <label class="switch"><input type="checkbox" id="agy-strict-google" aria-label="Strict Google Compliance" /><span class="switch-track" aria-hidden="true"></span></label>
         </div>
       </div>
 
@@ -6515,6 +6520,7 @@ function renderRoutingForm() {
   $('#agy-prefix').value = agy.modelPrefix || '';
   $('#agy-ide-settings-path').value = agy.ideSettingsPath || '';
   $('#agy-unlock-orch').checked = !!agy.unlockOrchestrator;
+  if ($('#agy-strict-google')) $('#agy-strict-google').checked = agy.cloudCodeProxy === false;
   $('#agy-enable-trim').checked = !!agy.enableContextTrim;
   const upd = state.config.update || {};
   if ($('#update-mode')) $('#update-mode').value = upd.mode || 'notify';
@@ -6759,6 +6765,7 @@ function collectRoutingAndSync() {
   state.config.antigravity.modelPrefix = $('#agy-prefix').value.trim();
   state.config.antigravity.ideSettingsPath = $('#agy-ide-settings-path').value.trim();
   state.config.antigravity.unlockOrchestrator = $('#agy-unlock-orch').checked;
+  if ($('#agy-strict-google')) state.config.antigravity.cloudCodeProxy = !$('#agy-strict-google').checked;
   state.config.antigravity.enableContextTrim = $('#agy-enable-trim').checked;
   state.config.update = state.config.update || {};
   const updModeEl = $('#update-mode');
@@ -7372,6 +7379,7 @@ function addProviderPreset(kind) {
     together: { id: 'together-' + n, name: 'Together AI ' + n, api: 'openai-compatible', auth: 'bearer', baseUrl: 'https://api.together.xyz/v1', model: 'meta-llama/Llama-3.3-70B-Instruct-Turbo' },
     fireworks: { id: 'fireworks-' + n, name: 'Fireworks AI ' + n, api: 'openai-compatible', auth: 'bearer', baseUrl: 'https://api.fireworks.ai/inference/v1', model: 'accounts/fireworks/models/deepseek-v3' },
     gemini: { id: 'gemini-api-' + n, name: 'Google AI Studio ' + n, api: 'openai-compatible', auth: 'bearer', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-3.8-flash', reasoning: true, contextWindow: 1000000, maxTokens: 65536 },
+    meta: { id: 'meta-muse-' + n, name: 'Meta AI / Muse ' + n, api: 'openai-responses', auth: 'bearer', baseUrl: 'https://api.meta.ai/v1', model: 'muse-spark-1.3', reasoning: true, contextWindow: 1048576, maxTokens: 131072 },
     qwen: { id: 'qwen-' + n, name: 'Qwen / DashScope ' + n, api: 'openai-compatible', auth: 'bearer', baseUrl: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', model: 'qwen-max' },
     zai: { id: 'zai-' + n, name: 'Z.ai / GLM ' + n, api: 'openai-compatible', auth: 'bearer', baseUrl: 'https://api.z.ai/api/paas/v4', model: 'glm-5.3' },
     kimi: { id: 'kimi-' + n, name: 'Moonshot / Kimi ' + n, api: 'openai-compatible', auth: 'bearer', baseUrl: 'https://api.moonshot.ai/v1', model: 'kimi-k2.5' },

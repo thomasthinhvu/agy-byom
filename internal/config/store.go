@@ -15,32 +15,44 @@ import (
 	"time"
 )
 
+type persistedKeyEntry struct {
+	ID        string `json:"id"`
+	Label     string `json:"label,omitempty"`
+	APIKeyRaw string `json:"apiKey"`
+	Enabled   bool   `json:"enabled"`
+	Priority  int    `json:"priority,omitempty"`
+}
+
 // persistedProvider mirrors ProviderConfig but writes raw API keys explicitly
 // ONLY when persisting to the 0600 config vault file on disk.
 type persistedProvider struct {
-	ID            string            `json:"id"`
-	Name          string            `json:"name"`
-	Enabled       bool              `json:"enabled"`
-	API           string            `json:"api"`
-	BaseURL       string            `json:"baseUrl"`
-	AuthType      string            `json:"auth"`
-	APIKeyRaw     string            `json:"apiKey"`
-	FastMode      bool              `json:"fastMode,omitempty"`
-	AccountID     string            `json:"accountId,omitempty"`
-	CustomHeaders map[string]string `json:"customHeaders,omitempty"`
-	Source        string            `json:"source,omitempty"`
-	Models        []ModelConfig     `json:"models"`
+	ID              string              `json:"id"`
+	Name            string              `json:"name"`
+	Enabled         bool                `json:"enabled"`
+	API             string              `json:"api"`
+	BaseURL         string              `json:"baseUrl"`
+	AuthType        string              `json:"auth"`
+	APIKeyRaw       string              `json:"apiKey"`
+	Keys            []persistedKeyEntry `json:"keys,omitempty"`
+	KeyStrategy     string              `json:"keyStrategy,omitempty"`
+	DailyRequestCap int                 `json:"dailyRequestCap,omitempty"`
+	FastMode        bool                `json:"fastMode,omitempty"`
+	AccountID       string              `json:"accountId,omitempty"`
+	CustomHeaders   map[string]string   `json:"customHeaders,omitempty"`
+	Source          string              `json:"source,omitempty"`
+	Models          []ModelConfig       `json:"models"`
 }
 
 type persistedServerConfig struct {
-	Host             string `json:"host"`
-	Port             int    `json:"port"`
-	ProxyURL         string `json:"proxyUrl,omitempty"`
-	AllowInsecureLAN bool   `json:"allowInsecureLan,omitempty"`
-	ReadTimeoutSec   int    `json:"readTimeoutSec"`
-	WriteTimeoutSec  int    `json:"writeTimeoutSec"`
-	UpstreamTimeout  int    `json:"upstreamTimeoutSec"`
-	LogPrompts       bool   `json:"logPrompts"`
+	Host              string `json:"host"`
+	Port              int    `json:"port"`
+	ProxyURL          string `json:"proxyUrl,omitempty"`
+	AllowInsecureLAN  bool   `json:"allowInsecureLan,omitempty"`
+	ReadTimeoutSec    int    `json:"readTimeoutSec"`
+	WriteTimeoutSec   int    `json:"writeTimeoutSec"`
+	UpstreamTimeout   int    `json:"upstreamTimeoutSec"`
+	FastFailHeaderSec int    `json:"fastFailHeaderSec,omitempty"`
+	LogPrompts        bool   `json:"logPrompts"`
 }
 
 type persistedConfig struct {
@@ -228,8 +240,28 @@ func (s *Store) UpdateFromAPI(incoming Config) (Config, error) {
 	}
 	for i := range incoming.Providers {
 		p := &incoming.Providers[i]
-		if err := ResolveProviderCredentials(p, existing[p.ID], false); err != nil {
+		prevProv := existing[p.ID]
+		if err := ResolveProviderCredentials(p, prevProv, false); err != nil {
 			return Config{}, err
+		}
+		if len(p.Keys) > 0 {
+			prevKeys := map[string]SecretString{}
+			if prevProv != nil {
+				for _, pk := range prevProv.Keys {
+					prevKeys[pk.ID] = pk.APIKey
+				}
+			}
+			for ki := range p.Keys {
+				k := &p.Keys[ki]
+				kraw := k.APIKey.Expose()
+				if kraw == "" || strings.Contains(kraw, "••••") || kraw == "[REDACTED]" {
+					if prev, ok := prevKeys[k.ID]; ok {
+						k.APIKey = prev
+					} else if strings.Contains(kraw, "••••") || kraw == "[REDACTED]" {
+						return Config{}, fmt.Errorf("provider %q key %q: masked placeholder cannot be used as a new apiKey", p.ID, k.ID)
+					}
+				}
+			}
 		}
 	}
 
@@ -616,32 +648,49 @@ func rejectSymlink(path string) error {
 func toPersisted(cfg Config) persistedConfig {
 	providers := make([]persistedProvider, len(cfg.Providers))
 	for i, p := range cfg.Providers {
+		var pKeys []persistedKeyEntry
+		if len(p.Keys) > 0 {
+			pKeys = make([]persistedKeyEntry, len(p.Keys))
+			for ki, k := range p.Keys {
+				pKeys[ki] = persistedKeyEntry{
+					ID:        k.ID,
+					Label:     k.Label,
+					APIKeyRaw: k.APIKey.Expose(),
+					Enabled:   k.Enabled,
+					Priority:  k.Priority,
+				}
+			}
+		}
 		providers[i] = persistedProvider{
-			ID:            p.ID,
-			Name:          p.Name,
-			Enabled:       p.Enabled,
-			API:           p.API,
-			BaseURL:       p.BaseURL,
-			AuthType:      p.AuthType,
-			APIKeyRaw:     p.APIKey.Expose(),
-			AccountID:     p.AccountID,
-			FastMode:      p.FastMode,
-			CustomHeaders: cloneMap(p.CustomHeaders),
-			Source:        p.Source,
-			Models:        append([]ModelConfig{}, p.Models...),
+			ID:              p.ID,
+			Name:            p.Name,
+			Enabled:         p.Enabled,
+			API:             p.API,
+			BaseURL:         p.BaseURL,
+			AuthType:        p.AuthType,
+			APIKeyRaw:       p.APIKey.Expose(),
+			Keys:            pKeys,
+			KeyStrategy:     p.KeyStrategy,
+			DailyRequestCap: p.DailyRequestCap,
+			AccountID:       p.AccountID,
+			FastMode:        p.FastMode,
+			CustomHeaders:   cloneMap(p.CustomHeaders),
+			Source:          p.Source,
+			Models:          append([]ModelConfig{}, p.Models...),
 		}
 	}
 	return persistedConfig{
 		SchemaVersion: cfg.SchemaVersion,
 		Server: persistedServerConfig{
-			Host:             cfg.Server.Host,
-			Port:             cfg.Server.Port,
-			ProxyURL:         cfg.Server.ProxyURL,
-			AllowInsecureLAN: cfg.Server.AllowInsecureLAN,
-			ReadTimeoutSec:   cfg.Server.ReadTimeoutSec,
-			WriteTimeoutSec:  cfg.Server.WriteTimeoutSec,
-			UpstreamTimeout:  cfg.Server.UpstreamTimeout,
-			LogPrompts:       cfg.Server.LogPrompts,
+			Host:              cfg.Server.Host,
+			Port:              cfg.Server.Port,
+			ProxyURL:          cfg.Server.ProxyURL,
+			AllowInsecureLAN:  cfg.Server.AllowInsecureLAN,
+			ReadTimeoutSec:    cfg.Server.ReadTimeoutSec,
+			WriteTimeoutSec:   cfg.Server.WriteTimeoutSec,
+			UpstreamTimeout:   cfg.Server.UpstreamTimeout,
+			FastFailHeaderSec: cfg.Server.FastFailHeaderSec,
+			LogPrompts:        cfg.Server.LogPrompts,
 		},
 		Providers:   providers,
 		Routing:     cfg.Routing,
@@ -655,32 +704,49 @@ func toPersisted(cfg Config) persistedConfig {
 func fromPersisted(pc persistedConfig) Config {
 	providers := make([]ProviderConfig, len(pc.Providers))
 	for i, p := range pc.Providers {
+		var keys []KeyEntry
+		if len(p.Keys) > 0 {
+			keys = make([]KeyEntry, len(p.Keys))
+			for ki, k := range p.Keys {
+				keys[ki] = KeyEntry{
+					ID:       k.ID,
+					Label:    k.Label,
+					APIKey:   NewSecret(k.APIKeyRaw),
+					Enabled:  k.Enabled,
+					Priority: k.Priority,
+				}
+			}
+		}
 		providers[i] = ProviderConfig{
-			ID:            p.ID,
-			Name:          p.Name,
-			Enabled:       p.Enabled,
-			API:           p.API,
-			BaseURL:       p.BaseURL,
-			AuthType:      p.AuthType,
-			APIKey:        NewSecret(p.APIKeyRaw),
-			AccountID:     p.AccountID,
-			FastMode:      p.FastMode,
-			CustomHeaders: cloneMap(p.CustomHeaders),
-			Source:        p.Source,
-			Models:        append([]ModelConfig{}, p.Models...),
+			ID:              p.ID,
+			Name:            p.Name,
+			Enabled:         p.Enabled,
+			API:             p.API,
+			BaseURL:         p.BaseURL,
+			AuthType:        p.AuthType,
+			APIKey:          NewSecret(p.APIKeyRaw),
+			Keys:            keys,
+			KeyStrategy:     p.KeyStrategy,
+			DailyRequestCap: p.DailyRequestCap,
+			AccountID:       p.AccountID,
+			FastMode:        p.FastMode,
+			CustomHeaders:   cloneMap(p.CustomHeaders),
+			Source:          p.Source,
+			Models:          append([]ModelConfig{}, p.Models...),
 		}
 	}
 	return Config{
 		SchemaVersion: pc.SchemaVersion,
 		Server: ServerConfig{
-			Host:             pc.Server.Host,
-			Port:             pc.Server.Port,
-			ProxyURL:         pc.Server.ProxyURL,
-			AllowInsecureLAN: pc.Server.AllowInsecureLAN,
-			ReadTimeoutSec:   pc.Server.ReadTimeoutSec,
-			WriteTimeoutSec:  pc.Server.WriteTimeoutSec,
-			UpstreamTimeout:  pc.Server.UpstreamTimeout,
-			LogPrompts:       pc.Server.LogPrompts,
+			Host:              pc.Server.Host,
+			Port:              pc.Server.Port,
+			ProxyURL:          pc.Server.ProxyURL,
+			AllowInsecureLAN:  pc.Server.AllowInsecureLAN,
+			ReadTimeoutSec:    pc.Server.ReadTimeoutSec,
+			WriteTimeoutSec:   pc.Server.WriteTimeoutSec,
+			UpstreamTimeout:   pc.Server.UpstreamTimeout,
+			FastFailHeaderSec: pc.Server.FastFailHeaderSec,
+			LogPrompts:        pc.Server.LogPrompts,
 		},
 		Providers:   providers,
 		Routing:     pc.Routing,
@@ -710,6 +776,9 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.Server.UpstreamTimeout == 0 {
 		cfg.Server.UpstreamTimeout = def.Server.UpstreamTimeout
+	}
+	if cfg.Server.FastFailHeaderSec == 0 {
+		cfg.Server.FastFailHeaderSec = def.Server.FastFailHeaderSec
 	}
 	if cfg.Routing.TierMap == nil {
 		cfg.Routing.TierMap = map[string]string{}
@@ -782,6 +851,9 @@ func cloneConfig(cfg Config) Config {
 	for i, p := range cfg.Providers {
 		cp := p
 		cp.CustomHeaders = cloneMap(p.CustomHeaders)
+		if len(p.Keys) > 0 {
+			cp.Keys = append([]KeyEntry{}, p.Keys...)
+		}
 		cp.Models = make([]ModelConfig, len(p.Models))
 		for j, m := range p.Models {
 			cm := m
@@ -811,6 +883,9 @@ func cloneConfig(cfg Config) Config {
 	out.Routing.FallbackOnStatuses = cloneStrings(cfg.Routing.FallbackOnStatuses)
 	out.Antigravity.ExtraOrchestrators = cloneStrings(cfg.Antigravity.ExtraOrchestrators)
 	out.Antigravity.SyncedModels = cloneStrings(cfg.Antigravity.SyncedModels)
+	if cfg.Antigravity.CloudCodeProxy != nil {
+		out.Antigravity.CloudCodeProxy = boolPtr(*cfg.Antigravity.CloudCodeProxy)
+	}
 	return out
 }
 

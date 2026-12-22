@@ -38,6 +38,7 @@ func ProviderPresets() map[string]PresetDefinition {
 		"together":         providerPreset("together", "Together AI", "openai-compatible", "bearer", "https://api.together.xyz/v1", "meta-llama/Llama-3.3-70B-Instruct-Turbo", false, 128000, 16384),
 		"fireworks":        providerPreset("fireworks", "Fireworks AI", "openai-compatible", "bearer", "https://api.fireworks.ai/inference/v1", "accounts/fireworks/models/deepseek-v3", false, 128000, 16384),
 		"gemini":           providerPreset("gemini-api", "Google AI Studio", "openai-compatible", "bearer", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.8-flash", true, 1000000, 65536, "text", "image"),
+		"meta":             providerPreset("meta-muse", "Meta AI / Muse", "openai-responses", "bearer", "https://api.meta.ai/v1", "muse-spark-1.3", true, 1048576, 131072, "text", "image"),
 		"qwen":             providerPreset("qwen", "Qwen / DashScope", "openai-compatible", "bearer", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "qwen-max", true, 128000, 32768),
 		"dashscope":        providerPreset("dashscope", "DashScope", "openai-compatible", "bearer", "https://dashscope.aliyuncs.com/compatible-mode/v1", "", false, 0, 0),
 		"zai":              providerPreset("zai", "Z.ai / GLM", "openai-compatible", "bearer", "https://api.z.ai/api/paas/v4", "glm-5.3", true, 200000, 32768),

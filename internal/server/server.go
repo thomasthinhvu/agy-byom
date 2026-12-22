@@ -30,6 +30,7 @@ type Server struct {
 	cloudCode      *cloudCodeClient
 	catalogFetches catalogFetchLog
 	siwc           *auth.SIWCManager
+	keyPool        *auth.KeyPool
 	kiroSignIn     *auth.KiroSignIn
 	kiroUsage      struct {
 		sync.Mutex
@@ -66,6 +67,7 @@ func New(store *config.Store, tel *telemetry.Store) *Server {
 		guard:             router.NewGuard(cfg.Guardrails),
 		telemetry:         tel,
 		cloudCode:         newCloudCodeClient(),
+		keyPool:           auth.NewKeyPool(),
 		geminiUpstreamURL: "https://generativelanguage.googleapis.com",
 		lastProxyURL:      strings.TrimSpace(cfg.Server.ProxyURL),
 		startedAt:         time.Now().UTC(),
@@ -299,6 +301,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/events", s.protectAdminAPI(requireMethod(http.MethodGet, s.handleLiveEvents)))
 	s.mux.HandleFunc("/api/v1/metrics/reset", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleResetMetrics)))
 	s.mux.HandleFunc("/api/v1/breaker/reset", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleResetBreaker)))
+	s.mux.HandleFunc("/api/v1/keys/reset-cooldown", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleResetKeyCooldown)))
 
 	// Gemini wire proxy endpoints
 	s.mux.HandleFunc("/studio", s.protectAdminAPI(s.handleStudioUI))
