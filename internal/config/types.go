@@ -59,11 +59,11 @@ type ProviderConfig struct {
 	ID              string            `json:"id"`
 	Name            string            `json:"name"`
 	Enabled         bool              `json:"enabled"`
-	API             string            `json:"api"`                 // "anthropic-messages", "openai-compatible", or "openai-responses"
-	BaseURL         string            `json:"baseUrl"`             // e.g., https://api.example.com
-	AuthType        string            `json:"auth"`                // "apiKey", "bearer", "none", or "chatgpt-oauth"
-	APIKey          SecretString      `json:"apiKey"`              // Redacted on standard MarshalJSON
-	Keys            []KeyEntry        `json:"keys,omitempty"`      // Optional multi-key pool for failover/rotation
+	API             string            `json:"api"`                   // "anthropic-messages", "openai-compatible", or "openai-responses"
+	BaseURL         string            `json:"baseUrl"`               // e.g., https://api.example.com
+	AuthType        string            `json:"auth"`                  // "apiKey", "bearer", "none", or "chatgpt-oauth"
+	APIKey          SecretString      `json:"apiKey"`                // Redacted on standard MarshalJSON
+	Keys            []KeyEntry        `json:"keys,omitempty"`        // Optional multi-key pool for failover/rotation
 	KeyStrategy     string            `json:"keyStrategy,omitempty"` // "fill-first" (default), "round-robin", "least-errors"
 	DailyRequestCap int               `json:"dailyRequestCap,omitempty"`
 	FastMode        bool              `json:"fastMode,omitempty"`
