@@ -7,8 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +22,7 @@ import (
 	"agy-byom/internal/auth"
 	"agy-byom/internal/config"
 	"agy-byom/internal/protocol"
+	"agy-byom/internal/version"
 )
 
 // protectAdminAPI blocks DNS rebinding (Host check), cross-site browser requests
@@ -29,32 +36,27 @@ func (s *Server) protectAdminAPI(next http.HandlerFunc) http.HandlerFunc {
 			})
 			return
 		}
-		if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
-			writeJSON(w, http.StatusForbidden, map[string]string{
-				"error": "cross-site admin API request blocked for security",
-			})
-			return
-		}
 		origin := strings.TrimSpace(r.Header.Get("Origin"))
-		if origin != "" && !isLoopbackOrigin(origin) {
-			writeJSON(w, http.StatusForbidden, map[string]string{
-				"error": "cross-origin admin API request blocked for security",
-			})
+		if ok, reason := browserRequestAllowed(r); !ok {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": reason})
 			return
 		}
-		if origin != "" {
+		// Echo ACAO only for the same-origin Origin; non-browser and
+		// vscode-file/webview Origins get no CORS headers.
+		if isSameOrigin(origin, r) {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
 		}
 		if r.Method == http.MethodOptions {
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete {
+			hasBody := r.ContentLength != 0 || len(r.TransferEncoding) > 0
 			ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
-			if ct != "" && !strings.HasPrefix(ct, "application/json") {
+			if (hasBody || ct != "") && !strings.HasPrefix(ct, "application/json") {
 				writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{
 					"error": "Content-Type must be application/json",
 				})
@@ -79,16 +81,6 @@ func isAllowedLoopbackHost(hostHeader string) bool {
 	return isLoopbackHostname(host)
 }
 
-func isLoopbackOrigin(origin string) bool {
-	l := strings.ToLower(origin)
-	return strings.HasPrefix(l, "http://127.0.0.1:") ||
-		strings.HasPrefix(l, "http://localhost:") ||
-		strings.HasPrefix(l, "http://[::1]:") ||
-		l == "http://127.0.0.1" ||
-		l == "http://localhost" ||
-		l == "http://[::1]"
-}
-
 func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 	cfg := s.store.Get()
 	providerIDs := make([]string, 0, len(cfg.Providers))
@@ -99,7 +91,10 @@ func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 		ProviderID    string   `json:"providerId"`
 		ProviderName  string   `json:"providerName"`
 		Enabled       bool     `json:"enabled"`
+		Hidden        bool     `json:"hidden,omitempty"`
 		Inputs        []string `json:"inputs"`
+		Reasoning     bool     `json:"reasoning"`
+		SupportsTools bool     `json:"supportsTools"`
 		ContextWindow int      `json:"contextWindow"`
 		MaxTokens     int      `json:"maxTokens"`
 		Tags          []string `json:"tags"`
@@ -115,7 +110,10 @@ func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 				ProviderID:    p.ID,
 				ProviderName:  p.Name,
 				Enabled:       p.Enabled && m.Enabled,
+				Hidden:        m.Hidden,
 				Inputs:        m.Inputs,
+				Reasoning:     m.Reasoning,
+				SupportsTools: m.SupportsTools,
 				ContextWindow: m.ContextWindow,
 				MaxTokens:     m.MaxTokens,
 				Tags:          m.Tags,
@@ -137,7 +135,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":         "1.3.0",
+		"version":         version.Version,
 		"uptimeSec":       int64(time.Since(s.startedAt).Seconds()),
 		"endpoint":        antigravity.EndpointBase(cfg),
 		"configPath":      s.store.Path(),
@@ -152,7 +150,242 @@ func (s *Server) handleOverview(w http.ResponseWriter, _ *http.Request) {
 		"chatgptAccounts": chatgptAccounts,
 		"chatgptPool":     chatgptPool,
 		"summary":         s.telemetry.Summary(60),
+		"update":          s.updateInfo(),
 	})
+}
+
+// updateInfo returns the cached update information without any network I/O.
+func (s *Server) updateInfo() version.UpdateInfo {
+	if s.updateChecker == nil {
+		return version.UpdateInfo{CurrentVersion: version.Version}
+	}
+	return s.updateChecker.Cached()
+}
+
+// handleUpdateCheck triggers an on-demand update check and returns the result.
+// The request never blocks the gateway for long: the checker has its own
+// timeout and fails open when GitHub is unreachable.
+func (s *Server) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	writeJSON(w, http.StatusOK, s.CheckForUpdate(ctx))
+}
+
+func (s *Server) recordUpdateOutcome(at time.Time, errMsg string, res *version.ApplyResult) {
+	s.updateStateMu.Lock()
+	s.lastUpdateAttemptAt = at
+	s.lastUpdateError = errMsg
+	if res != nil {
+		cp := *res
+		s.lastUpdateResult = &cp
+	} else {
+		s.lastUpdateResult = nil
+	}
+	s.updateStateMu.Unlock()
+}
+
+// handleUpdateStatus reports current version, build metadata, cached update
+// status, update configuration, and last apply state without network I/O.
+func (s *Server) handleUpdateStatus(w http.ResponseWriter, _ *http.Request) {
+	cfg := s.store.Get()
+
+	s.updateStateMu.Lock()
+	attemptAt := s.lastUpdateAttemptAt
+	lastErr := s.lastUpdateError
+	var lastRes *version.ApplyResult
+	if s.lastUpdateResult != nil {
+		cp := *s.lastUpdateResult
+		lastRes = &cp
+	}
+	s.updateStateMu.Unlock()
+
+	payload := map[string]any{
+		"ok":             true,
+		"currentVersion": version.Version,
+		"build":          version.CurrentBuildInfo(),
+		"update":         s.updateInfo(),
+		"config":         cfg.Update,
+		"officialRepo":   version.DefaultUpdateRepo,
+		"inProgress":     s.updateInFlight.Load(),
+		"lastError":      lastErr,
+		"lastResult":     lastRes,
+	}
+	if !attemptAt.IsZero() {
+		payload["lastAttemptAt"] = attemptAt.UTC().Format(time.RFC3339)
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+// handleUpdateApply stages a verified release from the compiled official repo
+// and spawns the detached _finish-update helper to complete installation.
+func (s *Server) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
+	const maxUpdateApplyBodyBytes = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxUpdateApplyBodyBytes+1))
+	if err != nil || len(body) > maxUpdateApplyBodyBytes {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid or oversized update request"})
+		return
+	}
+
+	var req struct {
+		Force bool `json:"force"`
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) > 0 {
+		var rawMap map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &rawMap); err != nil || rawMap == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "request body must be a JSON object"})
+			return
+		}
+		for k := range rawMap {
+			if strings.EqualFold(k, "repository") || strings.EqualFold(k, "repo") {
+				writeJSON(w, http.StatusBadRequest, map[string]any{
+					"ok":    false,
+					"error": "repository override is not permitted over HTTP; use CLI --repo",
+				})
+				return
+			}
+		}
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request body: " + err.Error()})
+			return
+		}
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request body: trailing data"})
+			return
+		}
+	}
+
+	if !s.updateInFlight.CompareAndSwap(false, true) {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "an update is already in progress"})
+		return
+	}
+	defer s.updateInFlight.Store(false)
+
+	targetExe, exeErr := os.Executable()
+	if exeErr == nil {
+		if abs, absErr := filepath.Abs(targetExe); absErr == nil {
+			targetExe = abs
+		}
+		if resolved, symErr := filepath.EvalSymlinks(targetExe); symErr == nil {
+			targetExe = resolved
+		}
+	}
+
+	s.updateStateMu.Lock()
+	stageFn := s.stageUpdateFn
+	launchFn := s.launchFinishUpdateFn
+	serviceInstalledFn := s.serviceInstalledFn
+	shutdownFn := s.shutdownFn
+	s.updateStateMu.Unlock()
+
+	if stageFn == nil {
+		stageFn = version.StageRelease
+	}
+	if launchFn == nil {
+		launchFn = version.StartDetached
+	}
+	if serviceInstalledFn == nil {
+		serviceInstalledFn = antigravity.ServiceInstalled
+	}
+
+	stageCtx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+	defer cancel()
+
+	result, err := stageFn(stageCtx, version.ApplyOptions{
+		Repo:           version.DefaultUpdateRepo,
+		CurrentVersion: version.Version,
+		TargetBinary:   targetExe,
+		Force:          req.Force,
+	})
+	attemptAt := time.Now().UTC()
+	if err != nil {
+		s.recordUpdateOutcome(attemptAt, err.Error(), nil)
+		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+
+	if result.UpToDate && !req.Force {
+		s.recordUpdateOutcome(attemptAt, "", &result)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":       true,
+			"upToDate": true,
+			"result":   result,
+		})
+		return
+	}
+
+	targetBinary := strings.TrimSpace(result.BinaryPath)
+	if targetBinary == "" {
+		targetBinary = targetExe
+	}
+	if strings.TrimSpace(result.StagedPath) == "" || targetBinary == "" {
+		errMsg := "staged binary path or target binary path is empty"
+		s.recordUpdateOutcome(attemptAt, errMsg, &result)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": errMsg})
+		return
+	}
+
+	cfg := s.store.Get()
+	serviceInstalled := serviceInstalledFn()
+	helperArgs := []string{
+		"_finish-update",
+		"--staged", result.StagedPath,
+		"--target", targetBinary,
+		"--pid", strconv.Itoa(os.Getpid()),
+	}
+	if cfgPath := strings.TrimSpace(s.store.Path()); cfgPath != "" {
+		helperArgs = append(helperArgs, "--config", cfgPath)
+	}
+	if runtime.GOOS != "windows" {
+		// Give the gateway a brief window to flush its 200 OK response before
+		// systemd/launchctl restarts the service process.
+		helperArgs = append(helperArgs, "--delay-ms", "350")
+	}
+	if antigravity.GetSyncStatus(cfg).Active() {
+		helperArgs = append(helperArgs, "--sync")
+	}
+	if serviceInstalled {
+		helperArgs = append(helperArgs, "--restart")
+	}
+
+	helperExe := targetExe
+	if runtime.GOOS == "windows" {
+		// On Windows, run the staged binary itself so the running target
+		// executable unlocks once this gateway process exits.
+		helperExe = result.StagedPath
+	}
+	if helperExe == "" {
+		helperExe = result.StagedPath
+	}
+	if err := launchFn(helperExe, helperArgs); err != nil {
+		s.recordUpdateOutcome(attemptAt, err.Error(), &result)
+		writeJSON(w, http.StatusInternalServerError, map[string]any{
+			"ok":    false,
+			"error": "failed to launch update helper: " + err.Error(),
+		})
+		return
+	}
+
+	result.NeedsRestart = true
+	s.recordUpdateOutcome(attemptAt, "", &result)
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":               true,
+		"applying":         true,
+		"currentVersion":   result.CurrentVersion,
+		"targetVersion":    result.TargetVersion,
+		"releaseUrl":       result.ReleaseURL,
+		"restartScheduled": serviceInstalled,
+	})
+	if flusher, ok := w.(http.Flusher); ok {
+		flusher.Flush()
+	}
+	if runtime.GOOS == "windows" && shutdownFn != nil {
+		go shutdownFn()
+	}
 }
 
 func (s *Server) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
@@ -163,6 +396,64 @@ func (s *Server) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
 		"configPath": s.store.Path(),
 		"endpoint":   antigravity.EndpointBase(cfg),
 	})
+}
+
+func (s *Server) handleExportConfig(w http.ResponseWriter, r *http.Request) {
+	format := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("format")))
+	data, err := s.store.ExportRedactedConfig(format)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	var payload any = json.RawMessage(data)
+	if format == "base64" {
+		payload = string(data)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "data": payload})
+}
+
+func (s *Server) handleImportConfig(w http.ResponseWriter, r *http.Request) {
+	data, err := io.ReadAll(io.LimitReader(r.Body, (2<<20)+1))
+	if err != nil || len(data) > 2<<20 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid or oversized config import"})
+		return
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil || fields == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "config import must be a JSON object"})
+		return
+	}
+	mode := r.URL.Query().Get("mode")
+	syncParam := strings.TrimSpace(r.URL.Query().Get("sync"))
+	syncRequested := syncParam == "1" || strings.EqualFold(syncParam, "true")
+	if raw, wrapped := fields["data"]; wrapped {
+		if value, ok := fields["mode"]; ok && json.Unmarshal(value, &mode) != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid import mode"})
+			return
+		}
+		if value, ok := fields["sync"]; ok && json.Unmarshal(value, &syncRequested) != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid sync flag"})
+			return
+		}
+		data = raw
+	}
+	updated, err := s.store.ImportConfig(data, mode)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	s.guard.UpdateConfig(updated.Guardrails)
+	result := map[string]any{"ok": true, "config": updated}
+	if syncRequested {
+		status, syncErr := antigravity.ApplySync(updated)
+		result["synced"] = syncErr == nil
+		if syncErr != nil {
+			result["syncError"] = syncErr.Error()
+		} else {
+			result["antigravity"] = status
+		}
+	}
+	writeJSON(w, http.StatusOK, result)
 }
 
 func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
@@ -209,6 +500,27 @@ func (s *Server) handleUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleReloadConfig re-reads config.json from disk into the running store and
+// guard so external writers (CLI config mutators, hand edits) take effect
+// without a restart and without the next Studio Save clobbering them.
+func (s *Server) handleReloadConfig(w http.ResponseWriter, _ *http.Request) {
+	updated, err := s.store.Reload()
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, os.ErrNotExist) {
+			status = http.StatusNotFound
+		}
+		writeJSON(w, status, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	s.guard.UpdateConfig(updated.Guardrails)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"configPath": s.store.Path(),
+		"config":     updated,
+	})
+}
+
 type providerActionReq struct {
 	ProviderID    string            `json:"providerId"`
 	ModelID       string            `json:"modelId"`
@@ -218,10 +530,6 @@ type providerActionReq struct {
 	APIKey        string            `json:"apiKey"`
 	AccountID     string            `json:"accountId"`
 	CustomHeaders map[string]string `json:"customHeaders"`
-}
-
-func isMaskedInput(v string) bool {
-	return v == "" || strings.Contains(v, "••••") || v == "[REDACTED]"
 }
 
 func resolveActionProvider(cfg config.Config, req providerActionReq) (config.ProviderConfig, string, error) {
@@ -242,10 +550,16 @@ func resolveActionProvider(cfg config.Config, req providerActionReq) (config.Pro
 		if modelID == "" && len(saved.Models) > 0 {
 			modelID = saved.Models[0].ID
 		}
-		if err := config.ValidateUpstreamURL(saved.BaseURL, cfg.Server.AllowInsecureLAN); err != nil {
+		out := *saved
+		expandedURL, err := config.ExpandProviderURL(out.BaseURL, out.AccountID)
+		if err != nil {
 			return config.ProviderConfig{}, "", err
 		}
-		return *saved, modelID, nil
+		out.BaseURL = expandedURL
+		if err := config.ValidateUpstreamURL(out.BaseURL, cfg.Server.AllowInsecureLAN); err != nil {
+			return config.ProviderConfig{}, "", err
+		}
+		return out, modelID, nil
 	}
 
 	api := config.NormalizeAPIType(req.API)
@@ -270,20 +584,11 @@ func resolveActionProvider(cfg config.Config, req providerActionReq) (config.Pro
 			baseURL = auth.DefaultSIWCResourceURL
 		}
 	}
-	key := req.APIKey
-	if isMaskedInput(key) && saved != nil {
-		key = saved.APIKey.Expose()
-	} else if strings.Contains(key, "••••") || key == "[REDACTED]" {
-		return config.ProviderConfig{}, "", errors.New("replace masked API key placeholder with a real key before testing")
+	if api == "kiro" && baseURL == "" {
+		baseURL = "https://kiro.dev"
 	}
-
 	hdrs := make(map[string]string, len(req.CustomHeaders))
 	for hk, hv := range req.CustomHeaders {
-		if isMaskedInput(hv) && saved != nil {
-			if pv, ok := saved.CustomHeaders[hk]; ok {
-				hv = pv
-			}
-		}
 		if strings.TrimSpace(hk) != "" {
 			hdrs[hk] = hv
 		}
@@ -299,9 +604,23 @@ func resolveActionProvider(cfg config.Config, req providerActionReq) (config.Pro
 		BaseURL:       baseURL,
 		API:           api,
 		AuthType:      authType,
-		APIKey:        config.NewSecret(key),
+		APIKey:        config.NewSecret(req.APIKey),
 		AccountID:     accountID,
 		CustomHeaders: hdrs,
+	}
+	if err := config.ResolveProviderCredentials(&prov, saved, true); err != nil {
+		return config.ProviderConfig{}, "", err
+	}
+	expandedURL, err := config.ExpandProviderURL(prov.BaseURL, prov.AccountID)
+	if err != nil {
+		return config.ProviderConfig{}, "", err
+	}
+	prov.BaseURL = expandedURL
+	// Probe/test actions carry no Models field; keep the saved models so
+	// reasoning probes (probeReasoning) also work for unsaved UI edits.
+	if saved != nil {
+		prov.FastMode = saved.FastMode
+		prov.Models = append([]config.ModelConfig(nil), saved.Models...)
 	}
 	if err := config.ValidateUpstreamURL(prov.BaseURL, cfg.Server.AllowInsecureLAN); err != nil {
 		return config.ProviderConfig{}, "", err
@@ -350,8 +669,45 @@ func (s *Server) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
 	defer cancel()
+
+	if prov.API == "kiro" {
+		a, aerr := auth.KiroAuthFor(ctx, prov.APIKey.Expose(), false)
+		if aerr != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": aerr.Error()})
+			return
+		}
+		models, merr := auth.KiroModels(ctx, a)
+		if merr != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": merr.Error()})
+			return
+		}
+		out := make([]map[string]any, 0, len(models))
+		for _, m := range models {
+			inputs := []string{"text"}
+			for _, in := range m.Inputs {
+				if strings.EqualFold(in, "IMAGE") {
+					inputs = append(inputs, "image")
+				}
+			}
+			reasoning := strings.Contains(strings.ToLower(m.ID), "claude") || m.ID == "auto"
+			maxOut := m.Output
+			if maxOut <= 0 {
+				maxOut = 64000
+			}
+			out = append(out, map[string]any{
+				"id": m.ID, "name": m.Name, "inputs": inputs, "reasoning": reasoning,
+				"contextWindow": m.Context, "maxTokens": maxOut,
+			})
+		}
+		resp := map[string]any{"ok": true, "endpoint": "Kiro (" + a.Region + ")", "models": out}
+		if a.SaveError != "" {
+			resp["warning"] = a.SaveError
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
 
 	if prov.AuthType == "chatgpt-oauth" {
 		// ChatGPT accounts: mode-aware listing (Codex backend vs SIWC /models)
@@ -365,105 +721,524 @@ func (s *Server) handleDiscoverModels(w http.ResponseWriter, r *http.Request) {
 		if acc.AuthMode == auth.AuthModeCodex {
 			endpoint = strings.TrimRight(s.siwc.CodexBaseURL(), "/") + "/models"
 		}
-		out := make([]map[string]string, 0, len(models))
+		out := make([]map[string]any, 0, len(models))
 		for _, m := range models {
-			out = append(out, map[string]string{"id": m.ID, "name": m.Name})
+			entry := map[string]any{"id": m.ID, "name": m.Name, "reasoning": m.Reasoning}
+			if m.ContextWindow > 0 {
+				entry["contextWindow"] = m.ContextWindow
+			}
+			if m.MaxTokens > 0 {
+				entry["maxTokens"] = m.MaxTokens
+			}
+			if len(m.ReasoningEfforts) > 0 {
+				entry["reasoningEfforts"] = m.ReasoningEfforts
+			}
+			if m.DefaultEffort != "" {
+				entry["defaultEffort"] = m.DefaultEffort
+			}
+			if len(m.Inputs) > 0 {
+				entry["inputs"] = m.Inputs
+			}
+			out = append(out, entry)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "endpoint": endpoint, "models": out})
 		return
 	}
 
-	endpoint := buildModelsListURL(prov.BaseURL)
-	if prov.APIKey.IsEmpty() {
-		if eff := prov.EffectiveKeys(); len(eff) > 0 {
-			prov.APIKey = eff[0].APIKey
-		}
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
-		return
-	}
-	if prov.API == "anthropic-messages" {
-		httpReq.Header.Set("anthropic-version", anthropicVersion)
-	}
-	applyProviderAuth(httpReq, prov)
-
-	client := s.noRedirectClient()
-	resp, err := client.Do(httpReq)
+	endpoint, models, err := s.discoverProviderModels(ctx, cfg, prov)
 	if err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": redactProviderSecrets(err.Error(), prov)})
 		return
 	}
-	defer resp.Body.Close()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "endpoint": endpoint, "models": models})
+}
 
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if resp.StatusCode >= 400 {
-		msg := redactProviderSecrets(strings.TrimSpace(string(body)), prov)
-		if len(msg) > 260 {
-			msg = msg[:260]
+type discoveredModel struct {
+	ID            string                     `json:"id"`
+	Name          string                     `json:"name"`
+	Reasoning     *bool                      `json:"reasoning,omitempty"`
+	SupportsTools *bool                      `json:"supportsTools,omitempty"`
+	ContextWindow int                        `json:"contextWindow,omitempty"`
+	MaxTokens     int                        `json:"maxTokens,omitempty"`
+	Inputs        []string                   `json:"inputs,omitempty"`
+	Pricing       *config.ModelPricingConfig `json:"pricing,omitempty"`
+}
+
+func discoveryKind(prov config.ProviderConfig, u *url.URL) string {
+	identity := strings.ToLower(prov.ID + " " + u.Hostname())
+	switch {
+	case strings.Contains(identity, "workers-ai") || strings.Contains(identity, "cloudflare") && strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/ai/v1"):
+		return "workers-ai"
+	case strings.Contains(identity, "dashscope"):
+		return "dashscope"
+	case strings.Contains(identity, "fireworks"):
+		return "fireworks"
+	case strings.Contains(identity, "siliconflow"):
+		return "siliconflow"
+	case strings.Contains(identity, "openrouter"):
+		return "openrouter"
+	case strings.Contains(identity, "undersky"):
+		return "undersky"
+	default:
+		return "generic"
+	}
+}
+
+func discoveryURL(prov config.ProviderConfig) (*url.URL, string, error) {
+	u, err := url.Parse(prov.BaseURL)
+	if err != nil {
+		return nil, "", errors.New("invalid provider URL")
+	}
+	kind := discoveryKind(prov, u)
+	query := u.Query()
+	u.RawQuery, u.Fragment = "", ""
+	if kind == "workers-ai" && strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/ai/v1") {
+		u.Path = strings.TrimSuffix(strings.TrimRight(u.Path, "/"), "/v1") + "/models/search"
+	} else {
+		u, err = url.Parse(buildModelsListURL(u.String()))
+		if err != nil {
+			return nil, "", errors.New("invalid model discovery URL")
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": fmt.Sprintf("HTTP %d: %s", resp.StatusCode, msg)})
+	}
+	switch kind {
+	case "workers-ai":
+		query.Set("page", "1")
+		query.Set("per_page", "100")
+	case "dashscope":
+		query.Set("page_no", "1")
+		query.Set("page_size", "100")
+	case "siliconflow":
+		query.Set("sub_type", "chat")
+	}
+	u.RawQuery = query.Encode()
+	return u, kind, nil
+}
+
+func validateDiscoveryURL(raw, origin string, allowLAN bool) error {
+	if !config.SameBaseURLOrigin(raw, origin) {
+		return errors.New("model discovery pagination must remain on the provider origin")
+	}
+	if err := config.ValidateUpstreamURL(raw, allowLAN); err != nil {
+		return errors.New("unsafe model discovery URL")
+	}
+	return nil
+}
+
+// discoverProviderModels bounds each response and never follows redirects or
+// pagination links outside the configured provider origin.
+func (s *Server) discoverProviderModels(ctx context.Context, cfg config.Config, prov config.ProviderConfig) (string, []discoveredModel, error) {
+	if expandedURL, err := config.ExpandProviderURL(prov.BaseURL, prov.AccountID); err != nil {
+		return "", nil, err
+	} else {
+		prov.BaseURL = expandedURL
+	}
+	isGoogleAI := strings.Contains(strings.ToLower(prov.BaseURL), "generativelanguage.googleapis.com")
+	u, kind, err := discoveryURL(prov)
+	if err != nil {
+		return "", nil, err
+	}
+	endpoint := u.String()
+	seenModels, visited, seenTokens := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	models := make([]discoveredModel, 0)
+	client := s.noRedirectClient()
+	for page := 1; page <= 10; page++ {
+		current := u.String()
+		if err := validateDiscoveryURL(current, prov.BaseURL, cfg.Server.AllowInsecureLAN); err != nil {
+			return endpoint, nil, err
+		}
+		if visited[current] {
+			break
+		}
+		visited[current] = true
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, current, nil)
+		if err != nil {
+			return endpoint, nil, errors.New("invalid model discovery request")
+		}
+		if prov.API == "anthropic-messages" {
+			req.Header.Set("anthropic-version", anthropicVersion)
+		}
+		applyProviderAuth(req, prov)
+		resp, err := client.Do(req)
+		if err != nil {
+			return endpoint, nil, fmt.Errorf("upstream model discovery failed: %s", redactProviderSecrets(err.Error(), prov))
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, (2<<20)+1))
+		resp.Body.Close()
+		if readErr != nil {
+			return endpoint, nil, errors.New("failed to read upstream model listing")
+		}
+		if len(body) > 2<<20 {
+			return endpoint, nil, errors.New("upstream model listing exceeded the 2 MiB response limit")
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return endpoint, nil, fmt.Errorf("upstream HTTP %d: provider model listing was not accessible", resp.StatusCode)
+		}
+		var payload any
+		if err := json.Unmarshal(body, &payload); err != nil {
+			return endpoint, nil, errors.New("upstream model listing was not valid JSON (provider access or HTML response)")
+		}
+		var obj map[string]any
+		var entries []any
+		switch value := payload.(type) {
+		case []any:
+			entries = value
+		case map[string]any:
+			obj = value
+			if success, ok := obj["success"].(bool); ok && !success {
+				return endpoint, nil, errors.New("upstream reported that model discovery was unsuccessful")
+			}
+			for _, key := range []string{"data", "models", "result"} {
+				if list, ok := obj[key].([]any); ok {
+					entries = list
+					break
+				}
+			}
+		default:
+			return endpoint, nil, errors.New("upstream model listing had an unsupported format")
+		}
+		newModels := 0
+		for _, raw := range entries {
+			m, ok := parseDiscoveredModel(raw, kind, isGoogleAI)
+			if !ok || seenModels[m.ID] {
+				continue
+			}
+			seenModels[m.ID] = true
+			models = append(models, m)
+			newModels++
+		}
+		// Validate advertised next links before deciding whether to stop, even
+		// when the page was empty or contained only duplicate models.
+		if next := discoveryString(obj, "next"); next != "" {
+			ref, err := url.Parse(next)
+			if err != nil {
+				return endpoint, nil, errors.New("invalid model discovery pagination URL")
+			}
+			nextURL := u.ResolveReference(ref)
+			if err := validateDiscoveryURL(nextURL.String(), prov.BaseURL, cfg.Server.AllowInsecureLAN); err != nil {
+				return endpoint, nil, err
+			}
+			if newModels == 0 {
+				break
+			}
+			u = nextURL
+			continue
+		}
+		if newModels == 0 {
+			break
+		}
+		query := u.Query()
+		switch kind {
+		case "workers-ai":
+			if info, ok := obj["result_info"].(map[string]any); ok {
+				if total := discoveryInt(info, "total_pages", "totalPages"); total > 0 && page >= total {
+					return endpoint, models, nil
+				}
+			}
+			query.Set("page", strconv.Itoa(page+1))
+		case "dashscope":
+			query.Set("page_no", strconv.Itoa(page+1))
+		case "fireworks":
+			token := discoveryString(obj, "nextPageToken", "next_page_token")
+			if token == "" || seenTokens[token] {
+				return endpoint, models, nil
+			}
+			seenTokens[token] = true
+			query.Set("pageToken", token)
+		default:
+			if kind == "undersky" {
+				s.enrichUnderSkySpecs(ctx, cfg, prov, models)
+			}
+			return endpoint, models, nil
+		}
+		u.RawQuery = query.Encode()
+	}
+	return endpoint, models, nil
+}
+
+// enrichUnderSkySpecs fetches same-origin /api/v1/endpoints metadata (public,
+// no auth header sent) to fill contextWindow, maxOutput, reasoning, tools, and
+// vision specs that UnderSky omits from /v1/models. Failures are non-fatal.
+func (s *Server) enrichUnderSkySpecs(ctx context.Context, cfg config.Config, prov config.ProviderConfig, models []discoveredModel) {
+	if len(models) == 0 {
 		return
 	}
-
-	type discoveredModel struct {
-		ID   string `json:"id"`
-		Name string `json:"name"`
+	base, err := url.Parse(prov.BaseURL)
+	if err != nil || base.Scheme == "" || base.Host == "" {
+		return
 	}
-	var parsed struct {
-		Data []struct {
-			ID          string `json:"id"`
-			DisplayName string `json:"display_name"`
-			Name        string `json:"name"`
+	epURL := &url.URL{Scheme: base.Scheme, Host: base.Host, Path: "/api/v1/endpoints"}
+	if err := validateDiscoveryURL(epURL.String(), prov.BaseURL, cfg.Server.AllowInsecureLAN); err != nil {
+		return
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, epURL.String(), nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("Accept", "application/json")
+	client := s.noRedirectClient()
+	resp, err := client.Do(req)
+	if err != nil {
+		return
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, (2<<20)+1))
+	resp.Body.Close()
+	if readErr != nil || len(body) > 2<<20 || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return
+	}
+	var doc struct {
+		Data struct {
+			Endpoints []struct {
+				Models []struct {
+					Model string `json:"model"`
+					Specs *struct {
+						ContextWindow int   `json:"contextWindow"`
+						MaxOutput     int   `json:"maxOutput"`
+						Reasoning     *bool `json:"reasoning"`
+						Tools         *bool `json:"tools"`
+						Vision        *bool `json:"vision"`
+					} `json:"specs"`
+				} `json:"models"`
+			} `json:"endpoints"`
 		} `json:"data"`
-		Models []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		} `json:"models"`
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "upstream /models did not return JSON"})
+	if err := json.Unmarshal(body, &doc); err != nil {
 		return
 	}
+	type specInfo struct {
+		contextWindow int
+		maxOutput     int
+		reasoning     *bool
+		tools         *bool
+		vision        *bool
+	}
+	byID := map[string]specInfo{}
+	for _, ep := range doc.Data.Endpoints {
+		for _, m := range ep.Models {
+			id := strings.TrimSpace(m.Model)
+			if id == "" || m.Specs == nil {
+				continue
+			}
+			cur := byID[id]
+			if cur.contextWindow == 0 && m.Specs.ContextWindow > 0 {
+				cur.contextWindow = m.Specs.ContextWindow
+			}
+			if cur.maxOutput == 0 && m.Specs.MaxOutput > 0 {
+				cur.maxOutput = m.Specs.MaxOutput
+			}
+			if cur.reasoning == nil && m.Specs.Reasoning != nil {
+				v := *m.Specs.Reasoning
+				cur.reasoning = &v
+			}
+			if cur.tools == nil && m.Specs.Tools != nil {
+				v := *m.Specs.Tools
+				cur.tools = &v
+			}
+			if cur.vision == nil && m.Specs.Vision != nil {
+				v := *m.Specs.Vision
+				cur.vision = &v
+			}
+			byID[id] = cur
+		}
+	}
+	for i := range models {
+		sp, ok := byID[models[i].ID]
+		if !ok {
+			continue
+		}
+		if models[i].ContextWindow == 0 && sp.contextWindow > 0 {
+			models[i].ContextWindow = sp.contextWindow
+		}
+		if models[i].MaxTokens == 0 && sp.maxOutput > 0 {
+			models[i].MaxTokens = sp.maxOutput
+		}
+		if models[i].Reasoning == nil && sp.reasoning != nil {
+			v := *sp.reasoning
+			models[i].Reasoning = &v
+		}
+		if models[i].SupportsTools == nil && sp.tools != nil {
+			v := *sp.tools
+			models[i].SupportsTools = &v
+		}
+		if len(models[i].Inputs) == 0 && sp.vision != nil {
+			if *sp.vision {
+				models[i].Inputs = []string{"text", "image"}
+			} else {
+				models[i].Inputs = []string{"text"}
+			}
+		}
+	}
+}
 
-	seen := map[string]bool{}
-	out := make([]discoveredModel, 0, len(parsed.Data)+len(parsed.Models))
-	for _, m := range parsed.Data {
-		id := strings.TrimSpace(m.ID)
-		if id == "" || seen[id] {
+func discoveryString(object map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if value, ok := object[key].(string); ok && strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
+}
+
+func discoveryNumber(object map[string]any, keys ...string) (float64, bool) {
+	for _, key := range keys {
+		var value float64
+		var err error
+		switch raw := object[key].(type) {
+		case float64:
+			value = raw
+		case string:
+			value, err = strconv.ParseFloat(raw, 64)
+		default:
 			continue
 		}
-		seen[id] = true
-		name := strings.TrimSpace(m.DisplayName)
-		if name == "" {
-			name = strings.TrimSpace(m.Name)
+		if err == nil && !math.IsNaN(value) && !math.IsInf(value, 0) && value >= 0 {
+			return value, true
 		}
-		if name == "" {
-			name = id
-		}
-		out = append(out, discoveredModel{ID: id, Name: name})
 	}
-	for _, m := range parsed.Models {
-		id := strings.TrimSpace(m.ID)
-		if id == "" {
-			id = strings.TrimSpace(m.Name)
-		}
-		if id == "" || seen[id] {
-			continue
-		}
-		seen[id] = true
-		name := strings.TrimSpace(m.Name)
-		if name == "" {
-			name = id
-		}
-		out = append(out, discoveredModel{ID: id, Name: name})
+	return 0, false
+}
+
+func discoveryInt(object map[string]any, keys ...string) int {
+	value, ok := discoveryNumber(object, keys...)
+	if !ok || value > float64(int(^uint(0)>>1)) {
+		return 0
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":       true,
-		"endpoint": endpoint,
-		"models":   out,
-	})
+	return int(value)
+}
+
+func isNonChatDiscoveryCategory(category string) bool {
+	for _, nonChat := range []string{"embedding", "rerank", "moderation", "text-to-speech", "speech-to-text", "audio-transcription", "whisper", "imagen", "veo"} {
+		if strings.Contains(category, nonChat) {
+			return true
+		}
+	}
+	for _, token := range strings.FieldsFunc(category, func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+	}) {
+		if token == "aqa" || token == "tts" || token == "embed" || token == "embeddings" {
+			return true
+		}
+	}
+	return false
+}
+
+func parseDiscoveredModel(raw any, kind string, isGoogleAI bool) (discoveredModel, bool) {
+	object, ok := raw.(map[string]any)
+	if !ok {
+		if name, ok := raw.(string); ok {
+			object = map[string]any{"id": name}
+		} else {
+			return discoveredModel{}, false
+		}
+	}
+	id := discoveryString(object, "id", "name", "model")
+	if id == "" {
+		return discoveredModel{}, false
+	}
+	category := strings.ToLower(id + " " + discoveryString(object, "type", "task", "pipeline_tag", "sub_type"))
+	if isNonChatDiscoveryCategory(category) {
+		return discoveredModel{}, false
+	}
+	name := discoveryString(object, "display_name", "displayName", "name")
+	if name == "" {
+		name = id
+	}
+	model := discoveredModel{
+		ID: id, Name: name,
+		ContextWindow: discoveryInt(object, "contextWindow", "context_window", "context_length", "max_context_length", "inputTokenLimit"),
+		MaxTokens:     discoveryInt(object, "maxTokens", "max_tokens", "max_output_tokens", "maxOutputTokens", "outputTokenLimit"),
+	}
+	if top, ok := object["top_provider"].(map[string]any); ok && model.MaxTokens == 0 {
+		model.MaxTokens = discoveryInt(top, "max_completion_tokens", "max_output_tokens")
+	}
+	if limits, ok := object["limits"].(map[string]any); ok {
+		if model.ContextWindow == 0 {
+			model.ContextWindow = discoveryInt(limits, "context", "context_window", "input")
+		}
+		if model.MaxTokens == 0 {
+			model.MaxTokens = discoveryInt(limits, "output", "max_output_tokens")
+		}
+	}
+	if reasoning, ok := object["reasoning"].(bool); ok {
+		model.Reasoning = &reasoning
+	} else if parameters, ok := object["supported_parameters"].([]any); ok {
+		for _, parameter := range parameters {
+			name, ok := parameter.(string)
+			if !ok {
+				continue
+			}
+			if (name == "reasoning" || name == "reasoning_effort") && model.Reasoning == nil {
+				reasoning := true
+				model.Reasoning = &reasoning
+			}
+			if name == "tools" && model.SupportsTools == nil {
+				tools := true
+				model.SupportsTools = &tools
+			}
+		}
+	}
+	var inputs any
+	for _, key := range []string{"inputs", "input_modalities", "inputModalities"} {
+		if object[key] != nil {
+			inputs = object[key]
+			break
+		}
+	}
+	if architecture, ok := object["architecture"].(map[string]any); ok && inputs == nil {
+		inputs = architecture["input_modalities"]
+	}
+	if list, ok := inputs.([]any); ok {
+		seen := map[string]bool{}
+		for _, rawInput := range list {
+			if input, ok := rawInput.(string); ok {
+				input = strings.ToLower(strings.TrimSpace(input))
+				if input != "" && !seen[input] {
+					model.Inputs = append(model.Inputs, input)
+					seen[input] = true
+				}
+			}
+		}
+	}
+	if price, ok := object["pricing"].(map[string]any); ok {
+		input, hasInput := discoveryNumber(price, "inputPerM", "input_per_million", "prompt_per_1m")
+		output, hasOutput := discoveryNumber(price, "outputPerM", "output_per_million", "completion_per_1m")
+		cache, hasCache := discoveryNumber(price, "cacheReadPerM", "cache_read_per_million", "cache_hit_per_1m", "cache_read_per_1m")
+		cacheCreate, hasCacheCreate := discoveryNumber(price, "cacheCreatePerM", "cache_create_per_million", "cache_write_per_million", "cache_write_per_1m", "cache_create_per_1m")
+		if kind == "openrouter" {
+			if value, ok := discoveryNumber(price, "prompt"); ok {
+				input, hasInput = value*1e6, true
+			}
+			if value, ok := discoveryNumber(price, "completion"); ok {
+				output, hasOutput = value*1e6, true
+			}
+			if value, ok := discoveryNumber(price, "input_cache_read"); ok {
+				cache, hasCache = value*1e6, true
+			}
+			if value, ok := discoveryNumber(price, "input_cache_write"); ok {
+				cacheCreate, hasCacheCreate = value*1e6, true
+			}
+		}
+		if hasInput || hasOutput || hasCache || hasCacheCreate {
+			model.Pricing = &config.ModelPricingConfig{
+				InputPerM:       input,
+				OutputPerM:      output,
+				CacheReadPerM:   cache,
+				CacheCreatePerM: cacheCreate,
+			}
+		}
+	}
+	if isGoogleAI && strings.Contains(strings.ToLower(model.ID), "gemini") {
+		if model.Reasoning == nil {
+			r := true
+			model.Reasoning = &r
+		}
+		if model.ContextWindow == 0 {
+			model.ContextWindow = 1000000
+		}
+		if model.MaxTokens == 0 {
+			model.MaxTokens = 65536
+		}
+	}
+	return model, true
 }
 
 // hydrateActionAuth fills bearer credentials for probe/discover actions and
@@ -477,12 +1252,8 @@ func (s *Server) hydrateActionAuth(ctx context.Context, prov *config.ProviderCon
 		}
 		prov.AuthType = "bearer"
 		prov.APIKey = config.NewSecret(ti.AccessToken)
-		if strings.TrimSpace(prov.BaseURL) == "" {
-			if ti.AuthMode == auth.AuthModeCodex {
-				prov.BaseURL = auth.DefaultCodexBaseURL
-			} else {
-				prov.BaseURL = auth.DefaultSIWCResourceURL
-			}
+		if prov.API == "openai-responses" {
+			prov.BaseURL = s.subscriptionResponsesURL(ti.AuthMode)
 		}
 		return &ti, nil
 	}
@@ -513,11 +1284,14 @@ func (s *Server) doProviderProbe(
 	if prov.API == "anthropic-messages" {
 		httpReq.Header.Set("anthropic-version", anthropicVersion)
 	}
-	if ti != nil && ti.AuthMode == auth.AuthModeCodex {
+	if payload["stream"] == true {
 		httpReq.Header.Set("Accept", "text/event-stream")
-		auth.ApplyCodexHeaders(httpReq, ti.ChatGPTAccountID, derivePromptCacheKey(prov.ID, fmt.Sprint(payload["model"])))
+	}
+	if ti != nil && ti.AuthMode == auth.AuthModeCodex {
+		auth.ApplyCodexHeaders(httpReq, ti.ChatGPTAccountID, derivePromptCacheKey(prov.ID, fmt.Sprint(payload["model"]), ""))
 	}
 	applyProviderAuth(httpReq, prov)
+	applyOpenCodeGoHeaders(httpReq, openCodeGoSession(httpReq.URL, prov.ID, ""))
 
 	start := time.Now()
 	testClient := s.noRedirectClient()
@@ -554,8 +1328,36 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
+
+	if prov.API == "kiro" {
+		gReq := &protocol.GeminiRequest{Contents: []protocol.GeminiContent{{
+			Role:  "user",
+			Parts: []protocol.GeminiPart{{Text: "Reply with exactly: OK"}},
+		}}}
+		aReq, aerr := protocol.GeminiToAnthropic(gReq, protocol.TranslateOptions{
+			Model: config.ModelConfig{ID: modelID, SupportsTools: true, MaxTokens: 512, DefaultMaxOut: 64},
+		})
+		if aerr != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "providerId": prov.ID, "modelId": modelID, "error": aerr.Error()})
+			return
+		}
+		gResp, statusCode, latencyMs, usage, perr := s.kiroProbe(ctx, prov, modelID, aReq)
+		if perr != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "providerId": prov.ID, "modelId": modelID, "statusCode": statusCode, "latencyMs": latencyMs, "error": perr.Error()})
+			return
+		}
+		var responseID string
+		if gResp != nil {
+			responseID = gResp.ResponseID
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": true, "providerId": prov.ID, "modelId": modelID, "statusCode": statusCode, "latencyMs": latencyMs,
+			"responseId": responseID, "inputTokens": usage.InputTokens, "outputTokens": usage.OutputTokens,
+		})
+		return
+	}
 
 	isSIWC := prov.AuthType == "chatgpt-oauth"
 	provCopy := prov
@@ -565,6 +1367,14 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	isCodex := ti != nil && ti.AuthMode == auth.AuthModeCodex
+
+	probeReasoning := false
+	for _, m := range prov.Models {
+		if strings.EqualFold(m.ID, modelID) && m.Reasoning && !strings.EqualFold(m.Thinking.Mode, "off") {
+			probeReasoning = true
+			break
+		}
+	}
 
 	var testPayload map[string]any
 	var endpoint string
@@ -579,23 +1389,30 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 				"content": "Reply with exactly: OK",
 			}},
 		}
+		if probeReasoning {
+			testPayload["reasoning_effort"] = "low"
+		}
 	case "openai-responses":
 		endpoint = buildOpenAIResponsesURL(provCopy.BaseURL)
 		testPayload = map[string]any{
 			"model":  modelID,
 			"store":  false,
-			"stream": false,
+			"stream": isSIWC,
 			"input": []map[string]any{{
 				"role":    "user",
 				"content": "Reply with exactly: OK",
 			}},
 		}
+		if tier := chatGPTTier(prov, modelID); tier != "" {
+			testPayload["service_tier"] = tier
+		}
+		if probeReasoning {
+			testPayload["reasoning"] = map[string]string{"effort": "low"}
+		}
 		if !isSIWC {
 			testPayload["max_output_tokens"] = 32
 		}
 		if isCodex {
-			endpoint = s.siwc.CodexResponsesURL()
-			testPayload["stream"] = true
 			testPayload["instructions"] = "You are a helpful coding assistant."
 			testPayload["input"] = []map[string]any{{
 				"type": "message",
@@ -649,16 +1466,17 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var parsed struct {
-		ID    string `json:"id"`
-		Model string `json:"model"`
-		Usage struct {
+		ServiceTier string `json:"service_tier"`
+		ID          string `json:"id"`
+		Model       string `json:"model"`
+		Usage       struct {
 			InputTokens      int `json:"input_tokens"`
 			OutputTokens     int `json:"output_tokens"`
 			PromptTokens     int `json:"prompt_tokens"`
 			CompletionTokens int `json:"completion_tokens"`
 		} `json:"usage"`
 	}
-	if isCodex {
+	if isSIWC && prov.API == "openai-responses" {
 		collected, cerr := protocol.CollectResponsesSSE(bytes.NewReader(respBody))
 		if cerr != nil {
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -673,6 +1491,7 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 		}
 		if collected != nil {
 			parsed.ID = collected.ID
+			parsed.ServiceTier = collected.ServiceTier
 			parsed.Model = collected.Model
 			if collected.Usage != nil {
 				parsed.Usage.InputTokens = collected.Usage.InputTokens
@@ -698,6 +1517,7 @@ func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {
 		"statusCode":   statusCode,
 		"latencyMs":    latencyMs,
 		"responseId":   parsed.ID,
+		"serviceTier":  parsed.ServiceTier,
 		"inputTokens":  inTok,
 		"outputTokens": outTok,
 	})
@@ -769,6 +1589,40 @@ func (s *Server) handleTestTools(w http.ResponseWriter, r *http.Request) {
 		Stream: false,
 	}
 
+	if prov.API == "kiro" {
+		aReq, aerr := protocol.GeminiToAnthropic(gReq, tOpts)
+		if aerr != nil {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "providerId": prov.ID, "modelId": modelID, "error": aerr.Error()})
+			return
+		}
+		gResp, statusCode, latencyMs, _, perr := s.kiroProbe(ctx, prov, modelID, aReq)
+		toolCalled, toolName := false, ""
+		if gResp != nil {
+			for _, c := range gResp.Candidates {
+				if c.Content == nil {
+					continue
+				}
+				for _, p := range c.Content.Parts {
+					if p.FunctionCall != nil {
+						toolCalled, toolName = true, p.FunctionCall.Name
+						break
+					}
+				}
+			}
+		}
+		errMsg := ""
+		if perr != nil {
+			errMsg = perr.Error()
+		} else if !toolCalled {
+			errMsg = "upstream accepted request but did not emit a tool call"
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": toolCalled, "toolCalled": toolCalled, "toolName": toolName,
+			"providerId": prov.ID, "modelId": modelID, "statusCode": statusCode, "latencyMs": latencyMs, "error": errMsg,
+		})
+		return
+	}
+
 	var endpoint string
 	var payloadMap map[string]any
 	switch prov.API {
@@ -783,9 +1637,6 @@ func (s *Server) handleTestTools(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(raw, &payloadMap)
 	case "openai-responses":
 		endpoint = buildOpenAIResponsesURL(provCopy.BaseURL)
-		if isCodex {
-			endpoint = s.siwc.CodexResponsesURL()
-		}
 		rReq, err := protocol.GeminiToResponses(gReq, protocol.ResponsesOptions{
 			TranslateOptions: tOpts,
 			OfficialOpenAI:   isSIWC || supportsResponsesNativeFeatures(provCopy.BaseURL),
@@ -797,10 +1648,12 @@ func (s *Server) handleTestTools(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
 			return
 		}
+		rReq.ServiceTier = chatGPTTier(prov, modelID)
 		raw, _ := json.Marshal(rReq)
 		_ = json.Unmarshal(raw, &payloadMap)
 	default:
 		endpoint = buildAnthropicMessagesURL(provCopy.BaseURL)
+		tOpts.OfficialAnthropic = isOfficialAnthropicBase(provCopy.BaseURL)
 		aReq, err := protocol.GeminiToAnthropic(gReq, tOpts)
 		if err != nil {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
@@ -836,13 +1689,13 @@ func (s *Server) handleTestTools(w http.ResponseWriter, r *http.Request) {
 	switch prov.API {
 	case "openai-compatible":
 		var oResp protocol.OpenAIResponse
-		if json.Unmarshal(respBody, &oResp) == nil {
+		if parseErr = json.Unmarshal(respBody, &oResp); parseErr == nil {
 			if parseErr = protocol.ValidateOpenAIUnary(&oResp); parseErr == nil {
 				gResp, _ = protocol.OpenAIUnaryToGemini(&oResp, modelID)
 			}
 		}
 	case "openai-responses":
-		if isCodex {
+		if isSIWC {
 			var collected *protocol.ResponsesObject
 			collected, parseErr = protocol.CollectResponsesSSE(bytes.NewReader(respBody))
 			if parseErr == nil {
@@ -850,15 +1703,18 @@ func (s *Server) handleTestTools(w http.ResponseWriter, r *http.Request) {
 			}
 		} else {
 			var rResp protocol.ResponsesObject
-			if json.Unmarshal(respBody, &rResp) == nil {
+			if parseErr = json.Unmarshal(respBody, &rResp); parseErr == nil {
 				gResp, _, parseErr = protocol.ResponsesUnaryToGemini(&rResp, modelID, isSIWC || supportsResponsesNativeFeatures(provCopy.BaseURL))
 			}
 		}
 	default:
 		var aResp protocol.AnthropicResponse
-		if json.Unmarshal(respBody, &aResp) == nil {
+		if parseErr = json.Unmarshal(respBody, &aResp); parseErr == nil {
 			gResp, _ = protocol.AnthropicUnaryToGemini(&aResp, modelID)
 		}
+	}
+	if parseErr != nil {
+		parseErr = fmt.Errorf("decode upstream tool-test response: %w", parseErr)
 	}
 
 	toolCalled := false
@@ -898,19 +1754,7 @@ func (s *Server) handleTestTools(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-type localRuntimeCandidate struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	BaseURL string `json:"baseUrl"`
-	API     string `json:"api"`
-}
-
-var defaultLocalRuntimes = []localRuntimeCandidate{
-	{ID: "ollama", Name: "Ollama (Local)", BaseURL: "http://127.0.0.1:11434/v1", API: "openai-compatible"},
-	{ID: "lmstudio", Name: "LM Studio (Local)", BaseURL: "http://127.0.0.1:1234/v1", API: "openai-compatible"},
-	{ID: "vllm", Name: "vLLM (Local)", BaseURL: "http://127.0.0.1:8000/v1", API: "openai-compatible"},
-	{ID: "llamacpp", Name: "llama.cpp (Local)", BaseURL: "http://127.0.0.1:8080/v1", API: "openai-compatible"},
-}
+var defaultLocalRuntimes = config.DefaultLocalRuntimes()
 
 func (s *Server) handleDetectLocal(w http.ResponseWriter, r *http.Request) {
 	type detectedRuntime struct {
@@ -1142,7 +1986,7 @@ func (s *Server) handleChatGPTModels(w http.ResponseWriter, r *http.Request) {
 		AccountID string `json:"accountId"`
 	}
 	_ = json.NewDecoder(io.LimitReader(r.Body, 16*1024)).Decode(&body)
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 
 	models, acc, err := s.siwc.FetchModels(ctx, strings.TrimSpace(body.AccountID))

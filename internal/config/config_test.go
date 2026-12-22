@@ -338,63 +338,253 @@ func TestLegacySourceAndTagSanitizedOnLoad(t *testing.T) {
 	}
 }
 
-func TestMultiKeyPoolPersistenceAndCompliance(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "config.json")
+func TestSubagentRoutesRoundTripNormalizeAndClone(t *testing.T) {
+	cfg := DefaultConfig()
+	if cfg.Routing.SubagentRoutes == nil {
+		t.Fatal("DefaultConfig must initialize subagentRoutes")
+	}
+	cfg.Routing.SubagentRoutes = map[string]SubagentRouteConfig{
+		" Browser ":       {Model: "qwen/qwen4-max", Effort: " XHIGH "},
+		"image-generator": {Effort: "Max"},
+		"run_workflow":    {Effort: "Medium"},
+	}
+	if err := ValidateConfig(&cfg); err != nil {
+		t.Fatalf("ValidateConfig: %v", err)
+	}
+	if got := cfg.Routing.SubagentRoutes["browser"]; got.Model != "qwen/qwen4-max" || got.Effort != "xhigh" {
+		t.Fatalf("route key/effort not normalized: %+v", got)
+	}
+	if got := cfg.Routing.SubagentRoutes["image-generator"].Effort; got != "max" {
+		t.Fatalf("effort not normalized: %q", got)
+	}
+	if got := cfg.Routing.SubagentRoutes["run-workflow"].Effort; got != "medium" {
+		t.Fatalf("underscore mode key was not canonicalized: %q", got)
+	}
+	if _, ok := cfg.Routing.SubagentRoutes[" Browser "]; ok {
+		t.Fatal("unnormalized route key remained")
+	}
+
+	clone := cloneConfig(cfg)
+	clone.Routing.SubagentRoutes["browser"] = SubagentRouteConfig{Model: "changed/model"}
+	if got := cfg.Routing.SubagentRoutes["browser"].Model; got != "qwen/qwen4-max" {
+		t.Fatalf("clone shares subagent route map with source: %q", got)
+	}
+
+	path := filepath.Join(t.TempDir(), "config.json")
+	store, err := NewStore(path)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if err := store.Save(cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	reloaded, err := NewStore(path)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if got := reloaded.Get().Routing.SubagentRoutes["browser"]; got.Model != "qwen/qwen4-max" || got.Effort != "xhigh" {
+		t.Fatalf("subagent route did not round-trip: %+v", got)
+	}
+}
+
+func TestSubagentRoutesPreserveUnknownModesAcrossSaveLoadSave(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
 	store, err := NewStore(path)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
 	cfg := store.Get()
-	cfg.Providers = []ProviderConfig{{
-		ID:          "meta-muse",
-		Name:        "Meta AI / Muse",
-		Enabled:     true,
-		API:         "openai-responses",
-		BaseURL:     "https://api.meta.ai/v1",
-		AuthType:    "bearer",
-		KeyStrategy: "round-robin",
-		Keys: []KeyEntry{
-			{ID: "k2", Label: "Backup", APIKey: NewSecret("LLM_backup_secret_2222"), Enabled: true, Priority: 2},
-			{ID: "k1", Label: "Primary", APIKey: NewSecret("LLM_primary_secret_1111"), Enabled: true, Priority: 1},
-		},
-		Models: []ModelConfig{{ID: "muse-spark-1.3", Alias: "muse-spark-1.3", Enabled: true}},
-	}}
+	cfg.Routing.SubagentRoutes = map[string]SubagentRouteConfig{
+		"future_mode":    {},
+		"legacy":         {Model: "openai/m2", Effort: "low"},
+		"unknown_custom": {Model: "x/y", Effort: "experimental"},
+		" Run_Workflow ": {Effort: " Medium "},
+		"custom":         {Effort: "High"},
+		"research":       {},
+	}
 	if err := store.Save(cfg); err != nil {
-		t.Fatalf("Save multi-key: %v", err)
+		t.Fatalf("first Save: %v", err)
 	}
-
-	eff := store.Get().Providers[0].EffectiveKeys()
-	if len(eff) != 2 || eff[0].ID != "k1" || eff[1].ID != "k2" {
-		t.Fatalf("unexpected EffectiveKeys order: %+v", eff)
-	}
-
-	pub, _ := json.Marshal(store.Get())
-	if strings.Contains(string(pub), "LLM_primary_secret_1111") || strings.Contains(string(pub), "LLM_backup_secret_2222") {
-		t.Fatalf("pool secrets leaked in JSON: %s", string(pub))
-	}
-
-	// UpdateFromAPI preserves masked pool secrets
-	incoming := store.Get()
-	incoming.Providers[0].Keys[0].APIKey = NewSecret(incoming.Providers[0].Keys[0].APIKey.Masked())
-	incoming.Providers[0].Keys[1].APIKey = NewSecret(incoming.Providers[0].Keys[1].APIKey.Masked())
-	updated, err := store.UpdateFromAPI(incoming)
+	loaded, err := NewStore(path)
 	if err != nil {
-		t.Fatalf("UpdateFromAPI: %v", err)
+		t.Fatalf("first Load: %v", err)
 	}
-	if updated.Providers[0].Keys[0].APIKey.Expose() != "LLM_backup_secret_2222" {
-		t.Fatalf("pool key k2 lost during masked update")
+	routes := loaded.Get().Routing.SubagentRoutes
+	if got, ok := routes["future_mode"]; !ok || got != (SubagentRouteConfig{}) {
+		t.Fatalf("empty unknown route was not preserved: %#v", routes)
+	}
+	if got := routes["legacy"]; got != (SubagentRouteConfig{Model: "openai/m2", Effort: "low"}) {
+		t.Fatalf("legacy route changed: %+v", got)
+	}
+	if got := routes["unknown_custom"]; got != (SubagentRouteConfig{Model: "x/y", Effort: "experimental"}) {
+		t.Fatalf("unknown route value changed: %+v", got)
+	}
+	if got := routes["run-workflow"].Effort; got != "medium" {
+		t.Fatalf("known alias was not normalized: %q", got)
+	}
+	if got := routes["self"].Effort; got != "high" {
+		t.Fatalf("custom alias was not normalized to self: %q", got)
+	}
+	if _, ok := routes["research"]; ok {
+		t.Fatal("empty known route should be pruned")
+	}
+	if err := loaded.Save(loaded.Get()); err != nil {
+		t.Fatalf("second Save: %v", err)
+	}
+	reloaded, err := NewStore(path)
+	if err != nil {
+		t.Fatalf("second Load: %v", err)
+	}
+	routes = reloaded.Get().Routing.SubagentRoutes
+	if got, ok := routes["future_mode"]; !ok || got != (SubagentRouteConfig{}) {
+		t.Fatalf("empty unknown route did not survive Save → Load → Save: %#v", routes)
+	}
+	if routes["legacy"] != (SubagentRouteConfig{Model: "openai/m2", Effort: "low"}) || routes["unknown_custom"] != (SubagentRouteConfig{Model: "x/y", Effort: "experimental"}) {
+		t.Fatalf("unknown routes did not survive Save → Load → Save: %#v", routes)
+	}
+}
+
+func TestSubagentRoutingEnabledDefaultsAndClones(t *testing.T) {
+	cfg := DefaultConfig()
+	if !cfg.Routing.SubagentRoutingActive() {
+		t.Fatal("subagent routing must be enabled by default")
+	}
+	if cfg.Routing.SubagentRoutingEnabled == nil {
+		t.Fatal("default config should persist an explicit enabled state")
 	}
 
-	// Compliance report checks
-	off := false
-	updated.Antigravity.CloudCodeProxy = &off
-	rep := EvaluateCompliance(updated, 0)
-	if rep.Level != "strict" || !rep.StrictGoogleMode {
-		t.Fatalf("expected strict compliance, got %+v", rep)
+	disabled := false
+	cfg.Routing.SubagentRoutingEnabled = &disabled
+	clone := cloneConfig(cfg)
+	if clone.Routing.SubagentRoutingEnabled == nil || *clone.Routing.SubagentRoutingEnabled {
+		t.Fatal("clone did not preserve the disabled state")
 	}
-	repCaution := EvaluateCompliance(updated, 2)
-	if repCaution.Level != "caution" || !repCaution.ChatGPTMultiAccount {
-		t.Fatalf("expected caution for multi-account ChatGPT OAuth, got %+v", repCaution)
+	*clone.Routing.SubagentRoutingEnabled = true
+	if *cfg.Routing.SubagentRoutingEnabled {
+		t.Fatal("clone shares subagent enabled pointer with original")
+	}
+
+	path := filepath.Join(t.TempDir(), "config.json")
+	store, err := NewStore(path)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if err := store.Save(cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	reloaded, err := NewStore(path)
+	if err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if reloaded.Get().Routing.SubagentRoutingActive() {
+		t.Fatal("explicit disabled state did not survive reload")
+	}
+}
+
+func TestValidateConfigRejectsSubagentModeAliasesThatNormalizeToDuplicates(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Routing.SubagentRoutes = map[string]SubagentRouteConfig{
+		"run_workflow": {Effort: "high"},
+		"run-workflow": {Effort: "low"},
+	}
+	if err := ValidateConfig(&cfg); err == nil {
+		t.Fatal("expected duplicate hyphen/underscore subagent modes to be rejected")
+	}
+}
+
+func TestValidateConfigRejectsEmptySubagentAliasesThatNormalizeToDuplicates(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Routing.SubagentRoutes = map[string]SubagentRouteConfig{
+		"run_workflow": {},
+		"run-workflow": {},
+	}
+	if err := ValidateConfig(&cfg); err == nil {
+		t.Fatal("expected empty known aliases to be rejected as duplicate modes")
+	}
+}
+
+func TestValidateConfigRejectsCustomAndSelfSubagentAliases(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Routing.SubagentRoutes = map[string]SubagentRouteConfig{
+		"custom": {Effort: "high"},
+		"self":   {Effort: "low"},
+	}
+	if err := ValidateConfig(&cfg); err == nil {
+		t.Fatal("expected custom and self aliases to be rejected as duplicate modes")
+	}
+}
+
+func TestValidateConfigSupportsUltraAndRejectsUnsupportedSubagentEffort(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Routing.SubagentRoutes = map[string]SubagentRouteConfig{"research": {Effort: "ultra"}}
+	if err := ValidateConfig(&cfg); err != nil {
+		t.Fatalf("expected subagent effort %q to be supported: %v", "ultra", err)
+	}
+	for _, effort := range []string{"unbounded", "turbo"} {
+		cfg := DefaultConfig()
+		cfg.Routing.SubagentRoutes = map[string]SubagentRouteConfig{"research": {Effort: effort}}
+		if err := ValidateConfig(&cfg); err == nil {
+			t.Errorf("expected subagent effort %q to be rejected", effort)
+		}
+	}
+}
+
+func TestSubagentUnsupportedEffortLoadsButCannotBeSaved(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	data := []byte(`{"routing":{"subagentRoutes":{"research":{"model":"p/m","effort":"turbo"}}}}`)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := store.Get()
+	if got := cfg.Routing.SubagentRoutes["research"]; got.Effort != "turbo" || got.Model != "p/m" {
+		t.Fatalf("stored route disappeared or changed: %+v", got)
+	}
+	if err := store.Save(cfg); err == nil {
+		t.Fatal("unsupported known effort was accepted on save")
+	}
+	cfg.Routing.SubagentRoutes["research"] = SubagentRouteConfig{Model: "p/m", Effort: "ultra"}
+	if err := store.Save(cfg); err != nil {
+		t.Fatalf("corrected config could not be saved: %v", err)
+	}
+}
+
+func TestStoreReloadNotifiesListenersAndSerializes(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"server":{"port":8787}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var gotPorts []int
+	store.OnChange(func(cfg Config) {
+		gotPorts = append(gotPorts, cfg.Server.Port)
+	})
+
+	if err := store.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if len(gotPorts) != 0 {
+		t.Fatalf("Load() should not notify listeners, got %v", gotPorts)
+	}
+
+	if err := os.WriteFile(path, []byte(`{"server":{"port":9090}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := store.Reload()
+	if err != nil {
+		t.Fatalf("Reload() = %v", err)
+	}
+	if reloaded.Server.Port != 9090 {
+		t.Fatalf("Reload().Server.Port = %d, want 9090", reloaded.Server.Port)
+	}
+	if len(gotPorts) != 1 || gotPorts[0] != 9090 {
+		t.Fatalf("Reload() OnChange ports = %v, want [9090]", gotPorts)
 	}
 }

@@ -1,19 +1,26 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"agy-byom/internal/auth"
 	"agy-byom/internal/config"
 	"agy-byom/internal/router"
 	"agy-byom/internal/telemetry"
+	"agy-byom/internal/version"
 )
 
 type Server struct {
@@ -21,12 +28,32 @@ type Server struct {
 	guard          *router.Guard
 	telemetry      *telemetry.Store
 	cloudCode      *cloudCodeClient
+	catalogFetches catalogFetchLog
 	siwc           *auth.SIWCManager
 	keyPool        *auth.KeyPool
-	httpClient     *http.Client
-	fastFailClient *http.Client
-	startedAt      time.Time
-	mux            *http.ServeMux
+	kiroSignIn     *auth.KiroSignIn
+	kiroUsage      struct {
+		sync.Mutex
+		at   time.Time
+		acct auth.KiroAccount
+		ok   bool
+	}
+	geminiUpstreamURL    string // defaults to https://generativelanguage.googleapis.com; overridable in tests
+	httpClient           *http.Client
+	startedAt            time.Time
+	mux                  *http.ServeMux
+	updateChecker        *version.UpdateChecker
+	updateInFlight       atomic.Bool
+	updateStateMu        sync.Mutex
+	lastUpdateAttemptAt  time.Time
+	lastUpdateError      string
+	lastUpdateResult     *version.ApplyResult
+	shutdownFn           func()
+	stageUpdateFn        func(context.Context, version.ApplyOptions) (version.ApplyResult, error)
+	launchFinishUpdateFn func(exe string, args []string) error
+	serviceInstalledFn   func() bool
+	proxyMu              sync.Mutex
+	lastProxyURL         string
 }
 
 func New(store *config.Store, tel *telemetry.Store) *Server {
@@ -35,83 +62,150 @@ func New(store *config.Store, tel *telemetry.Store) *Server {
 	if headerTimeout <= 0 {
 		headerTimeout = 120 * time.Second
 	}
-	fastFailSec := cfg.Server.FastFailHeaderSec
-	if fastFailSec <= 0 {
-		fastFailSec = 20
-	}
-	fastFailTimeout := time.Duration(fastFailSec) * time.Second
-	if fastFailTimeout > headerTimeout {
-		fastFailTimeout = headerTimeout
-	}
 	s := &Server{
-		store:     store,
-		guard:     router.NewGuard(cfg.Guardrails),
-		telemetry: tel,
-		cloudCode: newCloudCodeClient(),
-		keyPool:   auth.NewKeyPool(),
-		startedAt: time.Now().UTC(),
-		mux:       http.NewServeMux(),
+		store:             store,
+		guard:             router.NewGuard(cfg.Guardrails),
+		telemetry:         tel,
+		cloudCode:         newCloudCodeClient(),
+		keyPool:           auth.NewKeyPool(),
+		geminiUpstreamURL: "https://generativelanguage.googleapis.com",
+		lastProxyURL:      strings.TrimSpace(cfg.Server.ProxyURL),
+		startedAt:         time.Now().UTC(),
+		mux:               http.NewServeMux(),
+		updateChecker:     version.NewUpdateChecker(version.Version),
 	}
-	makeClient := func(hdrTimeout time.Duration) *http.Client {
-		return &http.Client{
-			// Timeout=0 so long streaming responses are never killed mid-stream;
-			// ResponseHeaderTimeout guards stalled upstreams before first byte.
-			Timeout: 0,
-			Transport: &http.Transport{
-				MaxIdleConns:          32,
-				MaxIdleConnsPerHost:   16,
-				IdleConnTimeout:       90 * time.Second,
-				ResponseHeaderTimeout: hdrTimeout,
-			},
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= 3 {
-					return errors.New("stopped after 3 redirects")
+	s.updateChecker.Configure(time.Duration(cfg.Update.CheckIntervalHours)*time.Hour, cfg.Update.Mode != "off")
+	s.httpClient = &http.Client{
+		// Timeout=0 so long streaming responses are never killed mid-stream;
+		// ResponseHeaderTimeout guards stalled upstreams before first byte.
+		Timeout:   0,
+		Transport: config.NewOutboundTransport(func() string { return store.Get().Server.ProxyURL }, headerTimeout),
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return errors.New("stopped after 3 redirects")
+			}
+			if req.URL == nil {
+				return errors.New("redirect missing target URL")
+			}
+			allowLAN := s.store.Get().Server.AllowInsecureLAN
+			if err := config.ValidateUpstreamURL(req.URL.String(), allowLAN); err != nil {
+				return fmt.Errorf("blocked unsafe redirect target %q: %w", req.URL.Host, err)
+			}
+			if len(via) > 0 && via[0].URL != nil {
+				if isOpenCodeGoChat(via[0].URL) && !isOpenCodeGoChat(req.URL) {
+					req.Header.Del(openCodeGoSessionHeader)
 				}
-				if req.URL == nil {
-					return errors.New("redirect missing target URL")
+				// Prevent remote upstreams from pivoting via redirect into loopback/private hosts
+				if !isLoopbackHostname(via[0].URL.Hostname()) && (isLoopbackHostname(req.URL.Hostname()) || isPrivateOrLocalHostname(req.URL.Hostname())) {
+					return fmt.Errorf("blocked cross-boundary redirect to local address %q", req.URL.Hostname())
 				}
-				allowLAN := s.store.Get().Server.AllowInsecureLAN
-				if err := config.ValidateUpstreamURL(req.URL.String(), allowLAN); err != nil {
-					return fmt.Errorf("blocked unsafe redirect target %q: %w", req.URL.Host, err)
-				}
-				if len(via) > 0 && via[0].URL != nil {
-					// Prevent remote upstreams from pivoting via redirect into loopback/private hosts
-					if !isLoopbackHostname(via[0].URL.Hostname()) && (isLoopbackHostname(req.URL.Hostname()) || isPrivateOrLocalHostname(req.URL.Hostname())) {
-						return fmt.Errorf("blocked cross-boundary redirect to local address %q", req.URL.Hostname())
-					}
-					if !strings.EqualFold(via[0].URL.Host, req.URL.Host) {
-						req.Header.Del("Authorization")
-						req.Header.Del("x-api-key")
-						req.Header.Del("Cookie")
-						for k := range req.Header {
-							lk := strings.ToLower(k)
-							if strings.Contains(lk, "key") || strings.Contains(lk, "token") || strings.Contains(lk, "auth") || strings.Contains(lk, "secret") {
-								req.Header.Del(k)
-							}
+				if !strings.EqualFold(via[0].URL.Host, req.URL.Host) {
+					req.Header.Del("Authorization")
+					req.Header.Del("x-api-key")
+					req.Header.Del("Cookie")
+					for k := range req.Header {
+						lk := strings.ToLower(k)
+						if strings.Contains(lk, "key") || strings.Contains(lk, "token") || strings.Contains(lk, "auth") || strings.Contains(lk, "secret") {
+							req.Header.Del(k)
 						}
 					}
 				}
-				return nil
-			},
-		}
+			}
+			return nil
+		},
 	}
-	s.httpClient = makeClient(headerTimeout)
-	s.fastFailClient = makeClient(fastFailTimeout)
 
 	store.OnChange(func(next config.Config) {
 		s.guard.UpdateConfig(next.Guardrails)
-		if next.Server.FastFailHeaderSec > 0 {
-			if tr, ok := s.fastFailClient.Transport.(*http.Transport); ok {
-				tr.ResponseHeaderTimeout = time.Duration(next.Server.FastFailHeaderSec) * time.Second
-			}
+		if s.updateChecker != nil {
+			s.updateChecker.Configure(time.Duration(next.Update.CheckIntervalHours)*time.Hour, next.Update.Mode != "off")
 		}
+		s.refreshProxyTransport(next.Server.ProxyURL)
 	})
 
 	accountsPath := auth.DefaultChatGPTAccountsPath(filepath.Dir(store.Path()))
 	s.siwc = auth.NewSIWCManager(accountsPath, s.httpClient)
+	auth.SetKiroTransport(s.httpClient.Transport)
+	if updateCheckAutoStartEnabled() {
+		// Follow newer Codex CLI releases so ChatGPT keeps offering new models
+		// (#63); tests stay on the compiled-in version.
+		auth.EnableCodexVersionLookup(s.httpClient.Transport)
+	}
+	auth.SetKiroAccountPath(filepath.Join(filepath.Dir(store.Path()), "kiro", "kiro-auth-token.json"))
+	s.kiroSignIn = auth.NewKiroSignIn()
 
 	s.registerRoutes()
+	if updateCheckAutoStartEnabled() {
+		// Warm the update cache in the background so neither startup nor the
+		// overview endpoint ever blocks on GitHub.
+		s.updateChecker.StartBackground(context.Background())
+	}
 	return s
+}
+
+func (s *Server) refreshProxyTransport(proxyURL string) {
+	trimmed := strings.TrimSpace(proxyURL)
+	s.proxyMu.Lock()
+	changed := trimmed != s.lastProxyURL
+	s.lastProxyURL = trimmed
+	s.proxyMu.Unlock()
+	if !changed {
+		return
+	}
+	if tr, ok := s.httpClient.Transport.(*http.Transport); ok && tr != nil {
+		tr.CloseIdleConnections()
+	}
+}
+
+// updateCheckAutoStartEnabled reports whether the gateway may start the
+// background update checker on its own. Unit tests never auto-start it:
+// they must not perform real network calls to GitHub.
+func updateCheckAutoStartEnabled() bool {
+	if version.UpdateCheckDisabled() {
+		return false
+	}
+	if flag.Lookup("test.v") != nil {
+		return false // running under `go test`
+	}
+	if len(os.Args) > 0 && strings.HasSuffix(os.Args[0], ".test") {
+		return false
+	}
+	return true
+}
+
+// SetShutdownFunc registers a callback invoked asynchronously when an applied
+// update requires the running gateway process to exit (e.g., on Windows so the
+// staged helper can replace the locked executable).
+func (s *Server) SetShutdownFunc(fn func()) {
+	s.updateStateMu.Lock()
+	s.shutdownFn = fn
+	s.updateStateMu.Unlock()
+}
+
+// StartUpdateChecker starts the non-blocking background update refresher.
+// It is a no-op when update checks are disabled via AGY_BYOM_NO_UPDATE_CHECK
+// and safe to call more than once (only the first call starts a goroutine).
+func (s *Server) StartUpdateChecker(ctx context.Context) {
+	if s.updateChecker == nil || version.UpdateCheckDisabled() {
+		return
+	}
+	s.updateChecker.StartBackground(ctx)
+}
+
+// UpdateChecker exposes the update checker so callers (CLI, tests) can read
+// the cached result without triggering network traffic.
+func (s *Server) UpdateChecker() *version.UpdateChecker {
+	return s.updateChecker
+}
+
+// CheckForUpdate performs an on-demand update check and returns the result.
+// The lookup is bounded by the checker timeout and never blocks longer than
+// the configured HTTP timeout.
+func (s *Server) CheckForUpdate(ctx context.Context) version.UpdateInfo {
+	if s.updateChecker == nil {
+		return version.UpdateInfo{CurrentVersion: version.Version}
+	}
+	return s.updateChecker.Refresh(ctx)
 }
 
 func (s *Server) SIWC() *auth.SIWCManager {
@@ -128,11 +222,12 @@ func (s *Server) ListenAddr() string {
 	if host == "" {
 		host = config.DefaultListenHost
 	}
+	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
 	port := cfg.Server.Port
 	if port == 0 {
 		port = config.DefaultListenPort
 	}
-	return fmt.Sprintf("%s:%d", host, port)
+	return net.JoinHostPort(host, strconv.Itoa(port))
 }
 
 func (s *Server) registerRoutes() {
@@ -146,6 +241,13 @@ func (s *Server) registerRoutes() {
 
 	// Admin REST API (Host + Origin + Sec-Fetch-Site + method-protected)
 	s.mux.HandleFunc("/api/v1/overview", s.protectAdminAPI(requireMethod(http.MethodGet, s.handleOverview)))
+	s.mux.HandleFunc("/api/v1/catalog/fetches", s.protectAdminAPI(requireMethod(http.MethodGet, s.handleCatalogFetches)))
+	s.mux.HandleFunc("/api/v1/presets", s.protectAdminAPI(requireMethod(http.MethodGet, func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "presets": config.ProviderPresets()})
+	})))
+	s.mux.HandleFunc("/api/v1/update/status", s.protectAdminAPI(requireMethod(http.MethodGet, s.handleUpdateStatus)))
+	s.mux.HandleFunc("/api/v1/update/check", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleUpdateCheck)))
+	s.mux.HandleFunc("/api/v1/update/apply", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleUpdateApply)))
 	s.mux.HandleFunc("/api/v1/config", s.protectAdminAPI(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
@@ -156,6 +258,9 @@ func (s *Server) registerRoutes() {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		}
 	}))
+	s.mux.HandleFunc("/api/v1/config/export", s.protectAdminAPI(requireMethod(http.MethodGet, s.handleExportConfig)))
+	s.mux.HandleFunc("/api/v1/config/import", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleImportConfig)))
+	s.mux.HandleFunc("/api/v1/reload", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleReloadConfig)))
 	s.mux.HandleFunc("/api/v1/providers/test", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleTestProvider)))
 	s.mux.HandleFunc("/api/v1/providers/test-tools", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleTestTools)))
 	s.mux.HandleFunc("/api/v1/providers/models", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleDiscoverModels)))
@@ -180,6 +285,18 @@ func (s *Server) registerRoutes() {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 		}
 	}))
+	s.mux.HandleFunc("/api/v1/kiro/signin", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleKiroSignInStart)))
+	s.mux.HandleFunc("/api/v1/kiro/signin/status", s.protectAdminAPI(requireMethod(http.MethodGet, s.handleKiroSignInStatus)))
+	s.mux.HandleFunc("/api/v1/kiro/signin/cancel", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleKiroSignInCancel)))
+	s.mux.HandleFunc("/api/v1/kiro/usage", s.protectAdminAPI(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet, http.MethodPost:
+			s.handleKiroUsage(w, r)
+		default:
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		}
+	}))
+	s.mux.HandleFunc("/api/v1/kiro/signout", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleKiroSignOut)))
 	s.mux.HandleFunc("/api/v1/antigravity/sync", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleAntigravitySync)))
 	s.mux.HandleFunc("/api/v1/events", s.protectAdminAPI(requireMethod(http.MethodGet, s.handleLiveEvents)))
 	s.mux.HandleFunc("/api/v1/metrics/reset", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleResetMetrics)))
@@ -187,17 +304,38 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("/api/v1/keys/reset-cooldown", s.protectAdminAPI(requireMethod(http.MethodPost, s.handleResetKeyCooldown)))
 
 	// Gemini wire proxy endpoints
-	s.mux.HandleFunc("/v1beta/", s.handleGeminiProxy)
-	s.mux.HandleFunc("/v1/", s.handleGeminiProxy)
-	s.mux.HandleFunc("/models", s.handleGeminiProxy)
-	s.mux.HandleFunc("/models/", s.handleGeminiProxy)
+	s.mux.HandleFunc("/studio", s.protectAdminAPI(s.handleStudioUI))
+	s.mux.HandleFunc("/studio/", s.protectAdminAPI(s.handleStudioUI))
+	s.mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	s.mux.HandleFunc("/v1beta/", protectGeminiProxy(s.handleGeminiProxy))
+	s.mux.HandleFunc("/v1/", protectGeminiProxy(s.handleGeminiProxy))
+	s.mux.HandleFunc("/models", protectGeminiProxy(s.handleGeminiProxy))
+	s.mux.HandleFunc("/models/", protectGeminiProxy(s.handleGeminiProxy))
 
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if isGRPCRequest(r) {
+			if ok, reason := browserRequestAllowed(r); !ok {
+				writeGeminiError(w, http.StatusForbidden, reason)
+				return
+			}
+			s.handleGRPCUpstreamPassthrough(w, r)
+			return
+		}
 		if isCloudCodePath(r.URL.Path) {
+			if ok, reason := browserRequestAllowed(r); !ok {
+				writeGeminiError(w, http.StatusForbidden, reason)
+				return
+			}
 			s.handleCloudCode(w, r)
 			return
 		}
 		if isAICodePath(r.URL.Path) {
+			if ok, reason := browserRequestAllowed(r); !ok {
+				writeGeminiError(w, http.StatusForbidden, reason)
+				return
+			}
 			s.handleAICode(w, r)
 			return
 		}
@@ -205,7 +343,8 @@ func (s *Server) registerRoutes() {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"ok":      true,
 				"service": "agy-byom",
-				"ui":      "Use the BYOM Studio plugin inside Antigravity (or CLI agy-byom)",
+				"ui":      "Use the BYOM Studio plugin inside Antigravity, or open /studio in a browser",
+				"studio":  "/studio",
 				"health":  "/healthz",
 			})
 			return

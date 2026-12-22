@@ -11,6 +11,9 @@ permissions:
 jobs:
   test:
     strategy:
+      # Report every OS even when one fails, so a single run proves the
+      # macOS/Windows behaviour instead of cancelling the remaining legs.
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
@@ -19,13 +22,18 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26"
-          cache: true
-      - name: Sync embedded plugin
+          cache: false
+      - name: Check formatting and plugin sync
         shell: bash
         run: |
-          rm -rf internal/plugin/dist
-          mkdir -p internal/plugin/dist
-          cp -r plugin/. internal/plugin/dist/
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then
+            echo "gofmt needed:"
+            echo "$out"
+            exit 1
+          fi
+          diff -ru --exclude=src plugin internal/plugin/dist
+          node scripts/build_studio.mjs --check
       - name: Vet
         run: go vet ./...
       - name: Test
@@ -33,11 +41,17 @@ jobs:
       - name: JS syntax
         run: |
           node --check plugin/sidecars/byom_studio/main.mjs
+          node --check scripts/build_studio.mjs
       - name: Shell syntax
         if: runner.os != 'Windows'
+        shell: bash
         run: |
           bash -n install.sh
           bash -n get.sh
+      - name: Installer checksum regression
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash tests/get_checksum_test.sh
 
   cross-build:
     runs-on: ubuntu-latest
@@ -46,6 +60,25 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.26"
-          cache: true
+          cache: false
       - name: Cross-compile all platforms
         run: make cross
+
+  npm-installer:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Syntax
+        shell: bash
+        run: |
+          for f in packages/npm/agy-byom/bin/*.js packages/npm/agy-byom/lib/*.js; do node --check "$f"; done
+      - name: Test
+        working-directory: packages/npm/agy-byom
+        run: npm test

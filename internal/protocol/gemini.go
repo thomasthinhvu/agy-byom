@@ -32,8 +32,11 @@ func IsBYOMSyntheticThoughtSignature(sig string) bool {
 	if err != nil {
 		return false
 	}
-	s := string(decoded)
-	return strings.HasPrefix(s, "agy-openai-reasoning-v1:") || strings.HasPrefix(s, anthropicThoughtSignaturePrefix) || strings.HasPrefix(s, rawThoughtSignaturePrefix)
+	return hasBYOMSignaturePrefix(string(decoded))
+}
+
+func hasBYOMSignaturePrefix(s string) bool {
+	return strings.HasPrefix(s, responsesSignaturePrefix) || strings.HasPrefix(s, anthropicThoughtSignaturePrefix) || strings.HasPrefix(s, rawThoughtSignaturePrefix)
 }
 
 // EncodeThoughtSignature wraps an Anthropic thinking signature with a
@@ -135,6 +138,7 @@ type GeminiFunctionResponse struct {
 	ID       string         `json:"id,omitempty"`
 	Name     string         `json:"name"`
 	Response map[string]any `json:"response"`
+	Parts    []GeminiPart   `json:"parts,omitempty"`
 }
 
 type GeminiTool struct {

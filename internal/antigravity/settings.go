@@ -2,37 +2,178 @@ package antigravity
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"agy-byom/internal/config"
 )
 
-// CustomModelEntry matches Antigravity CLI's exact customModelsConfig.customModels
-// array entry schema (modelName + label).
+// CustomModelEntry is one customModelsConfig.customModels entry (modelName +
+// label). Antigravity CLI 1.5.30+ stores entries as a label-keyed object;
+// older builds store the same entries as an array.
 type CustomModelEntry struct {
 	ModelName string `json:"modelName"`
 	Label     string `json:"label"`
 }
 
+// customModelsShape is the on-disk JSON shape of customModelsConfig.customModels.
+type customModelsShape int
+
+const (
+	customModelsArray customModelsShape = iota // agy < 1.5.30
+	customModelsMap                            // agy >= 1.5.30
+)
+
+// probeCustomModelsShape inspects the installed agy CLI. ok is false when no
+// CLI could be run; callers then keep the shape already present on disk.
+// Overridable in tests.
+var probeCustomModelsShape = func() (customModelsShape, bool) {
+	for _, bin := range agyBinaryCandidates() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		out, err := exec.CommandContext(ctx, bin, "--version").Output()
+		cancel()
+		if err != nil {
+			continue
+		}
+		major, minor, patch, ok := parseAgyVersion(string(out))
+		if !ok {
+			continue
+		}
+		if major > 1 || (major == 1 && (minor > 5 || (minor == 5 && patch >= 30))) {
+			return customModelsMap, true
+		}
+		return customModelsArray, true
+	}
+	return customModelsArray, false
+}
+
+func agyBinaryCandidates() []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	if p, err := exec.LookPath("agy"); err == nil {
+		add(p)
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		add(filepath.Join(home, ".local", "bin", "agy"))
+		add(filepath.Join(home, ".gemini", "bin", "agy"))
+	}
+	return out
+}
+
+// parseAgyVersion extracts the first X.Y[.Z] token from `agy --version`.
+func parseAgyVersion(s string) (major, minor, patch int, ok bool) {
+	for _, field := range strings.Fields(s) {
+		field = strings.TrimPrefix(strings.TrimSpace(field), "v")
+		parts := strings.Split(field, ".")
+		if len(parts) < 2 {
+			continue
+		}
+		a, err := strconv.Atoi(parts[0])
+		if err != nil {
+			continue
+		}
+		b, err := strconv.Atoi(parts[1])
+		if err != nil {
+			continue
+		}
+		c := 0
+		if len(parts) > 2 {
+			third := parts[2]
+			if i := strings.IndexAny(third, "-+"); i >= 0 {
+				third = third[:i]
+			}
+			c, _ = strconv.Atoi(third)
+		}
+		return a, b, c, true
+	}
+	return 0, 0, 0, false
+}
+
+// customModelsShapeFor prefers the installed CLI's schema; when it cannot be
+// probed, an existing map is kept, otherwise the legacy array is used.
+func customModelsShapeFor(doc map[string]any) customModelsShape {
+	if shape, ok := probeCustomModelsShape(); ok {
+		return shape
+	}
+	if cmc, ok := doc["customModelsConfig"].(map[string]any); ok {
+		if _, isMap := cmc["customModels"].(map[string]any); isMap {
+			return customModelsMap
+		}
+	}
+	return customModelsArray
+}
+
+var errSettingsRewrittenConcurrently = errors.New("settings.json kept being rewritten by another process; gateway models not applied")
+
 type SyncStatus struct {
-	SettingsPath    string             `json:"settingsPath"`
-	SettingsExists  bool               `json:"settingsExists"`
-	BackupExists    bool               `json:"backupExists"`
-	SyncedKeys      []string           `json:"syncedKeys"`
-	PendingKeys     []string           `json:"pendingKeys"`
-	InSync          bool               `json:"inSync"`
-	SettingsChanged bool               `json:"settingsChanged,omitempty"`
-	DesktopHook     DesktopHookStatus  `json:"desktopHook"`
-	IDE             IDESyncStatus      `json:"ide"`
-	Snippet         []CustomModelEntry `json:"snippet"`
-	EndpointBase    string             `json:"endpointBase"`
+	SettingsPath    string            `json:"settingsPath"`
+	SettingsExists  bool              `json:"settingsExists"`
+	BackupExists    bool              `json:"backupExists"`
+	SyncedKeys      []string          `json:"syncedKeys"`
+	PendingKeys     []string          `json:"pendingKeys"`
+	InSync          bool              `json:"inSync"`
+	SettingsChanged bool              `json:"settingsChanged,omitempty"`
+	DesktopHook     DesktopHookStatus `json:"desktopHook"`
+	IDE             IDESyncStatus     `json:"ide"`
+	Hub             HubSyncStatus     `json:"hub"`
+	// CLI describes the settings.json the Antigravity CLI reads.
+	CLI          HubSyncStatus      `json:"cli"`
+	Snippet      []CustomModelEntry `json:"snippet"`
+	EndpointBase string             `json:"endpointBase"`
+	// Note explains why the Antigravity settings are not in sync when the
+	// reason is not simply "the models are missing".
+	Note string `json:"note,omitempty"`
+	// RepairBlocked is true when a settings file exists but cannot be read
+	// or parsed. Rewriting it would destroy what the user (or another tool)
+	// wrote, so `agy-byom fix` must report it instead of repairing it.
+	RepairBlocked bool `json:"repairBlocked,omitempty"`
+	// HookRequired is true when the Antigravity shell hook is needed for
+	// this configuration (BYOM models or an orchestrator override are
+	// active). On Windows the user environment takes the role of the hook.
+	HookRequired bool `json:"hookRequired,omitempty"`
+}
+
+// Active reports whether Antigravity integration currently has synced gateway
+// state (any target settings file has synced models or the desktop hook is installed).
+func (s SyncStatus) Active() bool {
+	return s.InSync || len(s.SyncedKeys) > 0 || len(s.Hub.SyncedKeys) > 0 || s.IDE.InSync || s.DesktopHook.Installed
+}
+
+// HubSyncStatus reports the customModelsConfig state of the settings.json
+// read by the `agy --hub` process that the Antigravity IDE 2.9+ extension
+// spawns with --app_data_dir=antigravity.
+type HubSyncStatus struct {
+	SettingsPath   string   `json:"settingsPath"`
+	SettingsExists bool     `json:"settingsExists"`
+	BackupExists   bool     `json:"backupExists"`
+	SyncedKeys     []string `json:"syncedKeys"`
+	PendingKeys    []string `json:"pendingKeys"`
+	InSync         bool     `json:"inSync"`
+	// Note explains why the file is not in sync, when the reason is not
+	// simply "the models are missing". A malformed or unreadable file used
+	// to look like "nothing pending", which made verify report success.
+	Note string `json:"note,omitempty"`
+	// RepairBlocked is true when the file exists but cannot be read or
+	// parsed, or when its customModelsConfig block has a shape that
+	// agy-byom must not rewrite automatically.
+	RepairBlocked bool `json:"repairBlocked,omitempty"`
 }
 
 func DefaultSettingsPath() string {
@@ -50,16 +191,36 @@ func ResolveSettingsPath(cfg config.Config) string {
 	return DefaultSettingsPath()
 }
 
+// DefaultHubSettingsPath returns the settings.json of the Antigravity hub
+// (`agy --hub --app_data_dir=antigravity`), which the Antigravity IDE 2.9+
+// extension downloads to ~/.gemini/bin/agy and spawns. The hub resolves its
+// data dir under ~/.gemini on every OS, so there is no per-OS variant.
+func DefaultHubSettingsPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".gemini", "antigravity", "settings.json")
+}
+
+func ResolveHubSettingsPath(cfg config.Config) string {
+	if strings.TrimSpace(cfg.Antigravity.HubSettingsPath) != "" {
+		return cfg.Antigravity.HubSettingsPath
+	}
+	return DefaultHubSettingsPath()
+}
+
 func EndpointBase(cfg config.Config) string {
-	host := cfg.Server.Host
+	host := strings.TrimSpace(cfg.Server.Host)
 	if host == "" {
 		host = config.DefaultListenHost
 	}
+	host = strings.Trim(host, "[]")
 	port := cfg.Server.Port
 	if port == 0 {
 		port = config.DefaultListenPort
 	}
-	return fmt.Sprintf("http://%s:%d", host, port)
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(port))
 }
 
 // BuildCustomModelsList generates the exact customModelsConfig.customModels array
@@ -74,7 +235,9 @@ func BuildCustomModelsList(cfg config.Config) []CustomModelEntry {
 			continue
 		}
 		for _, m := range p.Models {
-			if !m.Enabled {
+			// Hidden models never reach settings.json; they exist only as
+			// routing targets behind a visible pool member.
+			if !m.Enabled || m.Hidden {
 				continue
 			}
 			label := m.Name
@@ -90,54 +253,145 @@ func BuildCustomModelsList(cfg config.Config) []CustomModelEntry {
 			})
 		}
 	}
-	if cfg.Antigravity.ExposeTierAliases && len(out) > 0 {
-		for _, slot := range []struct {
-			id    string
-			label string
-		}{
-			{id: "byom-auto", label: prefix + "BYOM Auto (Smart Default)"},
-			{id: "byom-fast", label: prefix + "BYOM Fast (Hot-Swap)"},
-			{id: "byom-reasoning", label: prefix + "BYOM Reasoning (Hot-Swap)"},
-		} {
-			out = append(out, CustomModelEntry{
-				ModelName: fmt.Sprintf("gemini-api://%s/models/%s", base, slot.id),
-				Label:     slot.label,
-			})
-		}
-	}
 	return out
 }
 
+// GetSyncStatus reports what the Antigravity surfaces currently carry.
+//
+// It demands only what applies to the configuration: the CLI and hub
+// settings files when a BYOM model is enabled, and the shell hook when a
+// model or an orchestrator override is active. A configuration with nothing
+// configured stays "not in sync", which is the idle state the updater and
+// the server API expect.
 func GetSyncStatus(cfg config.Config) SyncStatus {
 	path := ResolveSettingsPath(cfg)
 	desired := BuildCustomModelsList(cfg)
 	base := EndpointBase(cfg)
 	desktop := GetDesktopHookStatus()
 
-	st := SyncStatus{
-		SettingsPath: path,
-		DesktopHook:  desktop,
-		IDE:          GetIDESyncStatus(cfg),
-		Snippet:      desired,
-		EndpointBase: base,
-	}
+	cli := customModelsFileStatus(path, desired)
+	hub := customModelsFileStatus(ResolveHubSettingsPath(cfg), desired)
 
+	st := SyncStatus{
+		SettingsPath:   path,
+		SettingsExists: cli.SettingsExists,
+		BackupExists:   cli.BackupExists,
+		SyncedKeys:     cli.SyncedKeys,
+		PendingKeys:    cli.PendingKeys,
+		DesktopHook:    desktop,
+		IDE:            GetIDESyncStatus(cfg),
+		Hub:            hub,
+		CLI:            cli,
+		Snippet:        desired,
+		EndpointBase:   base,
+		RepairBlocked:  cli.RepairBlocked || hub.RepairBlocked,
+		HookRequired:   needsCloudCodeHook(cfg) && runtime.GOOS != "windows",
+	}
+	st.InSync = syncIsComplete(st, cli, hub, desktop, len(desired) > 0)
+	st.Note = joinSyncNotes(cli.Note, hub.Note)
+	return st
+}
+
+// syncIsComplete reports whether every surface that has to carry the gateway
+// models actually does.
+//
+// Only the surfaces that apply count: the CLI and hub settings files matter
+// when models are enabled, and the shell hook matters when a model or an
+// orchestrator override is active. A configuration with nothing to sync stays
+// "not in sync", which is what the rest of the code expects from an idle
+// installation.
+//
+// The IDE is deliberately not part of this aggregate. It has per-surface
+// states of its own (no settings file yet, not pointing at the gateway, the
+// user pointing it somewhere else), and they are judged where they are known:
+// `agy-byom verify` asks for the IDE only when the IDE is installed and
+// something is configured at all.
+func syncIsComplete(st SyncStatus, cli, hub HubSyncStatus, desktop DesktopHookStatus, modelsEnabled bool) bool {
+	if !modelsEnabled && !st.HookRequired {
+		return false
+	}
+	inSync := true
+	if modelsEnabled {
+		inSync = cli.InSync && hub.InSync
+	}
+	if st.HookRequired {
+		// When the hook cannot even be looked for (DesktopHook.EnvError),
+		// the state is unknown: the aggregate then says "not confirmed in
+		// sync" instead of claiming the hook is missing. `agy-byom verify`
+		// reports it as UNKNOWN.
+		inSync = inSync && desktop.Installed
+	}
+	return inSync
+}
+
+// joinSyncNotes combines the notes of the settings files without repeating
+// the same text twice.
+func joinSyncNotes(notes ...string) string {
+	var parts []string
+	for _, n := range notes {
+		n = strings.TrimSpace(n)
+		if n == "" {
+			continue
+		}
+		dup := false
+		for _, seen := range parts {
+			if seen == n {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			parts = append(parts, n)
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+// customModelsFileStatus compares the customModelsConfig entries of one
+// settings.json against the desired gateway models. InSync is true only when
+// there is at least one desired model and every one of them is present.
+func customModelsFileStatus(path string, desired []CustomModelEntry) HubSyncStatus {
+	st := HubSyncStatus{SettingsPath: path}
+	if path == "" {
+		return st
+	}
 	if _, err := os.Stat(path + ".agy-byom.bak"); err == nil {
 		st.BackupExists = true
 	}
 
-	raw, err := os.ReadFile(path)
+	raw, err := readFileRetry(path)
 	if err != nil {
-		for _, entry := range desired {
-			st.PendingKeys = append(st.PendingKeys, entry.Label)
+		st.markAllPending(desired)
+		if errors.Is(err, os.ErrNotExist) {
+			st.Note = "settings file does not exist yet"
+		} else {
+			st.Note = "settings file could not be read: " + err.Error()
+			st.RepairBlocked = true
 		}
-		sort.Strings(st.PendingKeys)
 		return st
 	}
 	st.SettingsExists = true
 
 	var doc map[string]any
 	if err := json.Unmarshal(raw, &doc); err != nil {
+		// A file that exists but cannot be parsed still has to be reported as
+		// pending: otherwise the caller sees "nothing to do" while the
+		// settings are broken. It must also not be repaired automatically:
+		// rewriting it would throw away whatever the user put there.
+		st.markAllPending(desired)
+		st.Note = "settings file is not valid JSON: " + err.Error()
+		st.RepairBlocked = true
+		return st
+	}
+	if doc == nil {
+		// Match VS Code and applyCustomModelsWithChange (settings_null_test.go):
+		// literal `null` is treated as an empty object.
+		doc = map[string]any{}
+	}
+	if reason, blocked := settingsShapeProblem(doc); blocked {
+		st.markAllPending(desired)
+		st.Note = reason
+		st.RepairBlocked = true
 		return st
 	}
 
@@ -151,16 +405,79 @@ func GetSyncStatus(cfg config.Config) SyncStatus {
 	}
 	sort.Strings(st.SyncedKeys)
 	sort.Strings(st.PendingKeys)
-	st.InSync = len(desired) > 0 && len(st.PendingKeys) == 0 && (runtime.GOOS == "windows" || desktop.Installed)
+	st.InSync = len(desired) > 0 && len(st.PendingKeys) == 0
 	return st
 }
 
-// ApplySync enables ALL THREE surfaces:
-//  1. Antigravity Desktop App 2.0 native model dropdown integration (via fail-safe env.sh hook)
-//  2. Antigravity CLI settings.json customModelsConfig.customModels array (with backup, OAuth untouched)
-//  3. Antigravity IDE user settings.json (jetski.cloudCodeUrl + language server env), when the IDE is installed
+// markAllPending reports every desired model as pending.
+func (st *HubSyncStatus) markAllPending(desired []CustomModelEntry) {
+	for _, entry := range desired {
+		st.PendingKeys = append(st.PendingKeys, entry.Label)
+	}
+	sort.Strings(st.PendingKeys)
+}
+
+// settingsShapeProblem reports whether the customModelsConfig block of a
+// settings document has a shape that agy-byom must not rewrite: it has to be
+// an object, and its customModels has to be a list or an object. Anything else
+// is a broken file that only the user can decide about.
+func settingsShapeProblem(doc map[string]any) (string, bool) {
+	raw, ok := doc["customModelsConfig"]
+	if !ok {
+		return "", false
+	}
+	cmc, ok := raw.(map[string]any)
+	if !ok {
+		return "the customModelsConfig block is not an object", true
+	}
+	models, ok := cmc["customModels"]
+	if !ok {
+		return "", false
+	}
+	switch models.(type) {
+	case []any, map[string]any:
+		return "", false
+	default:
+		return "the customModelsConfig.customModels block is neither a list nor an object", true
+	}
+}
+
+func hasEnabledBYOMModels(cfg config.Config) bool {
+	for _, p := range cfg.Providers {
+		if !p.Enabled {
+			continue
+		}
+		for _, m := range p.Models {
+			if m.Enabled {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func needsCloudCodeHook(cfg config.Config) bool {
+	return hasEnabledBYOMModels(cfg) || cfg.Antigravity.UnlockOrchestrator || len(cfg.Antigravity.ExtraOrchestrators) > 0
+}
+
+// desktopHookWanted reports whether ApplySync installs the desktop hook. On
+// Linux and macOS it follows needsCloudCodeHook. On Windows the hook is the
+// launcher plus the user environment, which Antigravity reads only when it
+// starts, so it stays even before the first BYOM model exists: otherwise
+// models added later in BYOM Studio stay hidden until Antigravity is quit and
+// reopened. The user environment still follows the gateway (winenv.go).
+func desktopHookWanted(goos string, cfg config.Config) bool {
+	return goos == "windows" || needsCloudCodeHook(cfg)
+}
+
+// ApplySync enables ALL surfaces (desktop env hook, CLI settings.json, hub
+// settings.json used by the Antigravity IDE 2.9+ hub, IDE user settings) when
+// BYOM models or CloudCode overrides are active, and cleans up gateway
+// overrides when everything is disabled so native Antigravity models are never
+// hijacked into an empty proxy. The Windows desktop hook is the exception: it
+// stays while the gateway runs (desktopHookWanted).
 //
-// SyncStatus.SettingsChanged is set to true iff at least one of those three
+// SyncStatus.SettingsChanged is set to true iff at least one of those
 // surfaces actually changed bytes on disk.
 func ApplySync(cfg config.Config) (SyncStatus, error) {
 	// Serialize in-process callers (HTTP + CLI in the same gateway process)...
@@ -177,8 +494,14 @@ func ApplySync(cfg config.Config) (SyncStatus, error) {
 	defer unlock()
 
 	hookBefore := snapshotPaths(desktopHookApplyPaths())
-	if _, err := InstallDesktopHook(cfg); err != nil {
-		return SyncStatus{}, fmt.Errorf("install desktop env hook: %w", err)
+	if !desktopHookWanted(runtime.GOOS, cfg) {
+		if _, err := RemoveDesktopHook(); err != nil {
+			return SyncStatus{}, fmt.Errorf("remove desktop env hook: %w", err)
+		}
+	} else {
+		if _, err := InstallDesktopHook(cfg); err != nil {
+			return SyncStatus{}, fmt.Errorf("install desktop env hook: %w", err)
+		}
 	}
 	desktopChanged := pathsChanged(hookBefore, desktopHookApplyPaths())
 
@@ -187,18 +510,27 @@ func ApplySync(cfg config.Config) (SyncStatus, error) {
 		return SyncStatus{}, err
 	}
 
+	hubChanged, err := applyHubSettingsWithChange(cfg)
+	if err != nil {
+		return SyncStatus{}, fmt.Errorf("apply hub settings: %w", err)
+	}
+
 	idePath := ResolveIDESettingsPath(cfg)
 	var ideBefore fileSnapshot
 	if idePath != "" {
 		ideBefore = snapshotFile(idePath)
 	}
-	if _, err := applyIDESettings(cfg); err != nil {
+	if !needsCloudCodeHook(cfg) {
+		if err := removeIDESettings(cfg); err != nil {
+			return SyncStatus{}, fmt.Errorf("clean IDE settings: %w", err)
+		}
+	} else if _, err := applyIDESettings(cfg); err != nil {
 		return SyncStatus{}, fmt.Errorf("apply IDE settings: %w", err)
 	}
 	ideChanged := idePath != "" && fileSnapshotChanged(ideBefore, snapshotFile(idePath))
 
 	st := GetSyncStatus(cfg)
-	st.SettingsChanged = desktopChanged || cliChanged || ideChanged
+	st.SettingsChanged = desktopChanged || cliChanged || hubChanged || ideChanged
 	return st, nil
 }
 
@@ -212,7 +544,31 @@ func applyCLISettingsWithChange(cfg config.Config) (bool, error) {
 	if path == "" {
 		return false, errors.New("could not determine Antigravity settings.json path")
 	}
+	return applyCustomModelsWithChange(cfg, path)
+}
 
+// applyHubSettingsWithChange syncs the gateway models into the hub
+// settings.json read by the Antigravity IDE 2.9+ hub. Unlike the CLI file it
+// is never created just to hold an empty list: with no enabled models only
+// agy-byom's own entries are removed from an existing file.
+func applyHubSettingsWithChange(cfg config.Config) (bool, error) {
+	path := ResolveHubSettingsPath(cfg)
+	if path == "" {
+		return false, errors.New("could not determine Antigravity hub settings.json path")
+	}
+	if len(BuildCustomModelsList(cfg)) == 0 {
+		return removeCustomModelsWithChange(cfg, path)
+	}
+	return applyCustomModelsWithChange(cfg, path)
+}
+
+// applyCustomModelsWithChange merges this gateway's models into the
+// customModelsConfig.customModels block of the settings.json at path, using
+// the array shape for agy < 1.5.30 and the label-keyed object shape for newer
+// CLIs. Entries whose modelName points at this gateway are owned by agy-byom
+// and replaced; every other entry and key is kept. The first existing version
+// of the file is backed up to <path>.agy-byom.bak. Callers hold the sync lock.
+func applyCustomModelsWithChange(cfg config.Config, path string) (bool, error) {
 	basePrefix := "gemini-api://" + EndpointBase(cfg) + "/models/"
 	desired := BuildCustomModelsList(cfg)
 
@@ -228,11 +584,19 @@ func applyCLISettingsWithChange(cfg config.Config) (bool, error) {
 		doc := map[string]any{}
 		var origRaw []byte
 		fileExisted := false
-		if raw, rerr := os.ReadFile(path); rerr == nil {
+		if raw, rerr := readFileRetry(path); rerr == nil {
 			origRaw = raw
 			fileExisted = true
 			if uerr := json.Unmarshal(raw, &doc); uerr != nil {
 				return changed, fmt.Errorf("parse existing %s: %w", path, uerr)
+			}
+			// The literal `null` decodes to a nil map; treat it as an empty
+			// document so the writes below cannot panic.
+			if doc == nil {
+				doc = map[string]any{}
+			}
+			if reason, blocked := settingsShapeProblem(doc); blocked {
+				return changed, fmt.Errorf("%s: %s (left untouched; fix JSON or move it aside)", path, reason)
 			}
 			if attempt == 0 {
 				bakPath := path + ".agy-byom.bak"
@@ -250,25 +614,11 @@ func applyCLISettingsWithChange(cfg config.Config) (bool, error) {
 		if cmc == nil {
 			cmc = map[string]any{}
 		}
-		// Keep non-agy-byom entries from the freshest file.
-		kept := make([]any, 0)
-		if arr, ok := cmc["customModels"].([]any); ok {
-			for _, item := range arr {
-				if m, ok := item.(map[string]any); ok {
-					if mn, _ := m["modelName"].(string); strings.HasPrefix(mn, basePrefix) {
-						continue
-					}
-				}
-				kept = append(kept, item)
-			}
+		if customModelsShapeFor(doc) == customModelsMap {
+			cmc["customModels"] = mergeCustomModelsMap(cmc["customModels"], desired, basePrefix)
+		} else {
+			cmc["customModels"] = mergeCustomModelsArray(cmc["customModels"], desired, basePrefix)
 		}
-		for _, entry := range desired {
-			kept = append(kept, map[string]any{
-				"modelName": entry.ModelName,
-				"label":     entry.Label,
-			})
-		}
-		cmc["customModels"] = kept
 		doc["customModelsConfig"] = cmc
 
 		b, err := marshalIndentedJSON(doc)
@@ -285,7 +635,7 @@ func applyCLISettingsWithChange(cfg config.Config) (bool, error) {
 		if len(desired) == 0 {
 			return changed, nil
 		}
-		raw, rerr := os.ReadFile(path)
+		raw, rerr := readFileRetry(path)
 		if rerr != nil {
 			if errors.Is(rerr, os.ErrNotExist) && attempt < maxAttempts-1 {
 				continue
@@ -311,13 +661,91 @@ func applyCLISettingsWithChange(cfg config.Config) (bool, error) {
 			return changed, nil
 		}
 		if attempt >= maxAttempts-1 {
-			return changed, fmt.Errorf("settings.json kept being rewritten by another process; gateway models not applied")
+			return changed, errSettingsRewrittenConcurrently
 		}
 	}
 }
 
+// mergeCustomModelsMap builds the 1.5.30+ label-keyed object: foreign entries
+// are kept, legacy array entries are migrated by label, and this gateway's
+// entries are replaced.
+func mergeCustomModelsMap(existing any, desired []CustomModelEntry, basePrefix string) map[string]any {
+	kept := map[string]any{}
+	add := func(label string, item any) {
+		if m, ok := item.(map[string]any); ok {
+			if mn, _ := m["modelName"].(string); strings.HasPrefix(mn, basePrefix) {
+				return
+			}
+			if label == "" {
+				label, _ = m["modelName"].(string)
+			}
+		}
+		if label != "" {
+			kept[label] = item
+		}
+	}
+	switch v := existing.(type) {
+	case map[string]any:
+		for label, item := range v {
+			add(label, item)
+		}
+	case []any:
+		for _, item := range v {
+			label := ""
+			if m, ok := item.(map[string]any); ok {
+				label, _ = m["label"].(string)
+			}
+			add(label, item)
+		}
+	}
+	for _, entry := range desired {
+		kept[entry.Label] = map[string]any{
+			"modelName": entry.ModelName,
+			"label":     entry.Label,
+		}
+	}
+	return kept
+}
+
+// mergeCustomModelsArray builds the legacy array shape. A map on disk (written
+// for a newer CLI) is flattened so a downgraded CLI keeps working.
+func mergeCustomModelsArray(existing any, desired []CustomModelEntry, basePrefix string) []any {
+	kept := make([]any, 0)
+	add := func(item any) {
+		if m, ok := item.(map[string]any); ok {
+			if mn, _ := m["modelName"].(string); strings.HasPrefix(mn, basePrefix) {
+				return
+			}
+		}
+		kept = append(kept, item)
+	}
+	switch v := existing.(type) {
+	case []any:
+		for _, item := range v {
+			add(item)
+		}
+	case map[string]any:
+		labels := make([]string, 0, len(v))
+		for label := range v {
+			labels = append(labels, label)
+		}
+		sort.Strings(labels)
+		for _, label := range labels {
+			add(v[label])
+		}
+	}
+	for _, entry := range desired {
+		kept = append(kept, map[string]any{
+			"modelName": entry.ModelName,
+			"label":     entry.Label,
+		})
+	}
+	return kept
+}
+
 // RemoveSync cleanly removes the Desktop App env hook, agy-byom entries from
-// Antigravity CLI settings.json, and the gateway keys from IDE settings.json.
+// the Antigravity CLI and hub settings.json files, and the gateway keys from
+// IDE settings.json.
 func RemoveSync(cfg config.Config) (SyncStatus, error) {
 	syncMu.Lock()
 	defer syncMu.Unlock()
@@ -329,7 +757,9 @@ func RemoveSync(cfg config.Config) (SyncStatus, error) {
 
 	hookPaths := desktopHookRemoveCandidatePaths()
 	hookBefore := snapshotPaths(hookPaths)
-	_, _ = RemoveDesktopHook()
+	if _, err := RemoveDesktopHook(); err != nil {
+		return SyncStatus{}, fmt.Errorf("remove the desktop env hook: %w", err)
+	}
 	desktopChanged := pathsChanged(hookBefore, hookPaths)
 
 	idePath := ResolveIDESettingsPath(cfg)
@@ -337,34 +767,54 @@ func RemoveSync(cfg config.Config) (SyncStatus, error) {
 	if idePath != "" {
 		ideBefore = snapshotFile(idePath)
 	}
-	_ = removeIDESettings(cfg)
+	if err := removeIDESettings(cfg); err != nil {
+		return SyncStatus{}, fmt.Errorf("clean IDE settings: %w", err)
+	}
 	ideChanged := idePath != "" && fileSnapshotChanged(ideBefore, snapshotFile(idePath))
 
-	path := ResolveSettingsPath(cfg)
-	raw, err := os.ReadFile(path)
+	cliChanged, err := removeCustomModelsWithChange(cfg, ResolveSettingsPath(cfg))
+	if err != nil {
+		return SyncStatus{}, err
+	}
+
+	var hubChanged bool
+	if hubPath := ResolveHubSettingsPath(cfg); hubPath != "" {
+		hubChanged, err = removeCustomModelsWithChange(cfg, hubPath)
+		if err != nil {
+			return SyncStatus{}, fmt.Errorf("clean hub settings: %w", err)
+		}
+	}
+	st := GetSyncStatus(cfg)
+	st.SettingsChanged = desktopChanged || cliChanged || hubChanged || ideChanged
+	return st, nil
+}
+
+// removeCustomModelsWithChange drops this gateway's entries from the
+// customModelsConfig of the settings.json at path, deleting the block when it
+// ends up empty. A missing file, or one without customModelsConfig, is left
+// alone. Callers hold the sync lock.
+func removeCustomModelsWithChange(cfg config.Config, path string) (bool, error) {
+	raw, err := readFileRetry(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			st := GetSyncStatus(cfg)
-			st.SettingsChanged = desktopChanged || ideChanged
-			return st, nil
+			return false, nil
 		}
-		return SyncStatus{}, err
+		return false, err
 	}
 	var doc map[string]any
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return SyncStatus{}, err
+		return false, err
 	}
 	cmc, ok := doc["customModelsConfig"].(map[string]any)
 	if !ok || cmc == nil {
-		st := GetSyncStatus(cfg)
-		st.SettingsChanged = desktopChanged || ideChanged
-		return st, nil
+		return false, nil
 	}
 
 	basePrefix := "gemini-api://" + EndpointBase(cfg) + "/models/"
-	kept := make([]any, 0)
-	if arr, ok := cmc["customModels"].([]any); ok {
-		for _, item := range arr {
+	switch v := cmc["customModels"].(type) {
+	case []any:
+		kept := make([]any, 0, len(v))
+		for _, item := range v {
 			if m, ok := item.(map[string]any); ok {
 				if mn, _ := m["modelName"].(string); strings.HasPrefix(mn, basePrefix) {
 					continue
@@ -372,11 +822,26 @@ func RemoveSync(cfg config.Config) (SyncStatus, error) {
 			}
 			kept = append(kept, item)
 		}
-	}
-	if len(kept) == 0 {
-		delete(cmc, "customModels")
-	} else {
-		cmc["customModels"] = kept
+		if len(kept) == 0 {
+			delete(cmc, "customModels")
+		} else {
+			cmc["customModels"] = kept
+		}
+	case map[string]any:
+		kept := make(map[string]any, len(v))
+		for label, item := range v {
+			if m, ok := item.(map[string]any); ok {
+				if mn, _ := m["modelName"].(string); strings.HasPrefix(mn, basePrefix) {
+					continue
+				}
+			}
+			kept[label] = item
+		}
+		if len(kept) == 0 {
+			delete(cmc, "customModels")
+		} else {
+			cmc["customModels"] = kept
+		}
 	}
 	if len(cmc) == 0 {
 		delete(doc, "customModelsConfig")
@@ -384,13 +849,7 @@ func RemoveSync(cfg config.Config) (SyncStatus, error) {
 		doc["customModelsConfig"] = cmc
 	}
 
-	cliChanged, err := writeJSONAtomicIfChanged(path, doc)
-	if err != nil {
-		return SyncStatus{}, err
-	}
-	st := GetSyncStatus(cfg)
-	st.SettingsChanged = desktopChanged || cliChanged || ideChanged
-	return st, nil
+	return writeJSONAtomicIfChanged(path, doc)
 }
 
 type fileSnapshot struct {
@@ -403,7 +862,7 @@ func snapshotFile(path string) fileSnapshot {
 	if path == "" {
 		return fileSnapshot{known: true}
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := readFileRetry(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return fileSnapshot{exists: false, known: true}
@@ -510,13 +969,21 @@ func extractCustomModelNames(doc map[string]any) map[string]bool {
 	if !ok {
 		return out
 	}
-	if arr, ok := cmc["customModels"].([]any); ok {
-		for _, item := range arr {
-			if m, ok := item.(map[string]any); ok {
-				if mn, _ := m["modelName"].(string); mn != "" {
-					out[mn] = true
-				}
+	add := func(item any) {
+		if m, ok := item.(map[string]any); ok {
+			if mn, _ := m["modelName"].(string); mn != "" {
+				out[mn] = true
 			}
+		}
+	}
+	switch v := cmc["customModels"].(type) {
+	case []any:
+		for _, item := range v {
+			add(item)
+		}
+	case map[string]any:
+		for _, item := range v {
+			add(item)
 		}
 	}
 	return out
@@ -540,7 +1007,7 @@ func writeJSONAtomicIfChanged(path string, doc any) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if existing, rerr := os.ReadFile(path); rerr == nil && bytes.Equal(existing, b) {
+	if existing, rerr := readFileRetry(path); rerr == nil && bytes.Equal(existing, b) {
 		return false, nil
 	}
 	if err := writeBytesAtomic(path, b); err != nil {
@@ -576,5 +1043,5 @@ func writeBytesAtomic(path string, b []byte) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	return os.Rename(tmpName, path)
+	return replaceFile(tmpName, path)
 }

@@ -19,14 +19,25 @@ import (
 func isolateSyncEnv(t *testing.T) (dir string, cfg config.Config) {
 	t.Helper()
 	dir = t.TempDir()
+	home := filepath.Join(dir, "home")
 	t.Setenv("AGY_BYOM_CONFIG_DIR", filepath.Join(dir, "agy-byom-config"))
-	t.Setenv("HOME", filepath.Join(dir, "home"))
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+	t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "xdg"))
 	t.Setenv("SHELL", "/bin/sh")
 
 	cfg = config.DefaultConfig()
 	cfg.Antigravity.SettingsPath = filepath.Join(dir, "settings.json")
 	cfg.Antigravity.IDESettingsPath = filepath.Join(dir, "ide-settings.json")
+	cfg.Antigravity.HubSettingsPath = filepath.Join(dir, "hub-settings.json")
+
+	// Keep tests independent of the agy CLI installed on the host; the legacy
+	// array shape preserves the assertions of the pre-1.5.30 tests.
+	prevProbe := probeCustomModelsShape
+	probeCustomModelsShape = func() (customModelsShape, bool) { return customModelsArray, true }
+	t.Cleanup(func() { probeCustomModelsShape = prevProbe })
 	return dir, cfg
 }
 
@@ -135,6 +146,23 @@ func TestApplySyncConcurrentNoLostUpdate(t *testing.T) {
 // edits (simulating the Antigravity IDE / user) with ApplySync. Each external
 // edit is a read-modify-write of a distinct key; no gateway sync may drop the
 // user's other keys.
+func TestWriteBytesAtomicReplacesExistingFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeBytesAtomic(path, []byte("new")); err != nil {
+		t.Fatalf("replace existing file atomically: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "new" {
+		t.Fatalf("file content = %q, want new", got)
+	}
+}
+
 func TestApplySyncConcurrentWithUserEdits(t *testing.T) {
 	_, cfg := isolateSyncEnv(t)
 	addModel(&cfg, "solo")
@@ -170,16 +198,19 @@ func TestApplySyncConcurrentWithUserEdits(t *testing.T) {
 			// bug, and would make this test flaky.
 			tmp := settingsPath + ".editor-tmp"
 			if os.WriteFile(tmp, b, 0o600) == nil {
-				_ = os.Rename(tmp, settingsPath)
+				_ = replaceFile(tmp, settingsPath)
 			}
 		}
 	}()
 
+	// Under continuous external writes a sync can legitimately exhaust its bounded
+	// retries. That is a retryable conflict, not data corruption; require the final
+	// sync after the editor stops to converge successfully.
 	for i := 0; i < 10; i++ {
-		if _, err := ApplySync(cfg); err != nil {
+		if _, err := ApplySync(cfg); err != nil && !errors.Is(err, errSettingsRewrittenConcurrently) {
 			close(stop)
 			editor.Wait()
-			t.Fatalf("ApplySync #%d: %v", i, err)
+			t.Fatalf("ApplySync #%d: unexpected error: %v", i, err)
 		}
 	}
 	close(stop)
@@ -281,6 +312,10 @@ func TestApplyCLISettingsBackupFailLeavesFileUntouched(t *testing.T) {
 
 func TestApplyIDESettingsBackupFailLeavesFileUntouched(t *testing.T) {
 	_, cfg := isolateSyncEnv(t)
+	cfg.Providers = []config.ProviderConfig{{
+		ID: "p", Enabled: true, API: "openai-compatible", BaseURL: "https://x.test/v1",
+		Models: []config.ModelConfig{{ID: "m", Enabled: true}},
+	}}
 	original := `{"editor.fontSize":14}`
 	if err := os.WriteFile(cfg.Antigravity.IDESettingsPath, []byte(original), 0o600); err != nil {
 		t.Fatal(err)

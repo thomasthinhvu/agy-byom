@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -19,50 +21,238 @@ import (
 	"agy-byom/internal/config"
 )
 
-type providerPreset struct {
-	ID            string
-	Name          string
-	API           string
-	Auth          string
-	BaseURL       string
-	DefaultModel  string
-	Reasoning     bool
-	Efforts       []string
-	DefaultEffort string
-	Inputs        []string
-	ContextWindow int
-	MaxTokens     int
-	DefaultMaxOut int
+// notifyGatewayReload asks a running `agy-byom serve` to re-read config.json
+// after the CLI changed it. Without this the daemon keeps its stale in-memory
+// config and would overwrite the CLI's edit on the next Studio save.
+// An offline gateway is a no-op (the next start reads the file); a reachable
+// gateway that refuses the reload only warns, since the file is already saved.
+func notifyGatewayReload(cfg config.Config) {
+	base := antigravity.EndpointBase(cfg)
+	client := &http.Client{Timeout: 5 * time.Second}
+	req, err := http.NewRequest(http.MethodPost, base+"/api/v1/reload", strings.NewReader("{}"))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return // gateway not running: nothing to notify
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return
+	}
+	var payload struct {
+		Error string `json:"error"`
+	}
+	_ = json.Unmarshal(body, &payload)
+	detail := strings.TrimSpace(payload.Error)
+	if detail == "" {
+		detail = http.StatusText(resp.StatusCode)
+	}
+	fmt.Fprintf(os.Stderr, "! Config saved, but the running gateway did not reload it (HTTP %d: %s). Restart `agy-byom serve` to apply.\n", resp.StatusCode, detail)
 }
 
-var cliPresets = map[string]providerPreset{
-	"anthropic":        {ID: "anthropic", Name: "Anthropic", API: "anthropic-messages", Auth: "apiKey", BaseURL: "https://api.anthropic.com", DefaultModel: "claude-sonnet-4-5", Reasoning: true, ContextWindow: 200000, MaxTokens: 64000},
-	"openai":           {ID: "openai", Name: "OpenAI", API: "openai-compatible", Auth: "bearer", BaseURL: "https://api.openai.com/v1", DefaultModel: "gpt-4.1", Reasoning: false, ContextWindow: 1000000, MaxTokens: 32768},
-	"openai-responses": {ID: "openai-responses", Name: "OpenAI Responses", API: "openai-responses", Auth: "bearer", BaseURL: "https://api.openai.com/v1", DefaultModel: "gpt-5.4", Reasoning: true, ContextWindow: 400000, MaxTokens: 128000},
-	"openrouter":       {ID: "openrouter", Name: "OpenRouter", API: "openai-compatible", Auth: "bearer", BaseURL: "https://openrouter.ai/api/v1", DefaultModel: "anthropic/claude-sonnet-4.5", Reasoning: true, ContextWindow: 200000, MaxTokens: 32768},
-	"deepseek":         {ID: "deepseek", Name: "DeepSeek", API: "openai-compatible", Auth: "bearer", BaseURL: "https://api.deepseek.com/v1", DefaultModel: "deepseek-chat", Reasoning: false, ContextWindow: 128000, MaxTokens: 8192},
-	"groq":             {ID: "groq", Name: "Groq", API: "openai-compatible", Auth: "bearer", BaseURL: "https://api.groq.com/openai/v1", DefaultModel: "llama-3.3-70b-versatile", Reasoning: false, ContextWindow: 128000, MaxTokens: 32768},
-	"together":         {ID: "together", Name: "Together AI", API: "openai-compatible", Auth: "bearer", BaseURL: "https://api.together.xyz/v1", DefaultModel: "meta-llama/Llama-3.3-70B-Instruct-Turbo", Reasoning: false, ContextWindow: 128000, MaxTokens: 16384},
-	"fireworks":        {ID: "fireworks", Name: "Fireworks AI", API: "openai-compatible", Auth: "bearer", BaseURL: "https://api.fireworks.ai/inference/v1", DefaultModel: "accounts/fireworks/models/deepseek-v3", Reasoning: false, ContextWindow: 128000, MaxTokens: 16384},
-	"gemini":           {ID: "gemini-api", Name: "Google AI Studio", API: "openai-compatible", Auth: "bearer", BaseURL: "https://generativelanguage.googleapis.com/v1beta/openai", DefaultModel: "gemini-2.5-pro", Reasoning: true, ContextWindow: 1000000, MaxTokens: 65536},
-	"meta":             {ID: "meta-muse", Name: "Meta AI / Muse", API: "openai-responses", Auth: "bearer", BaseURL: "https://api.meta.ai/v1", DefaultModel: "muse-spark-1.3", Reasoning: true, Efforts: []string{"minimal", "low", "medium", "high", "xhigh", "max"}, DefaultEffort: "high", Inputs: []string{"text", "image"}, ContextWindow: 1048576, MaxTokens: 131072, DefaultMaxOut: 32768},
-	"qwen":             {ID: "qwen", Name: "Qwen / DashScope", API: "openai-compatible", Auth: "bearer", BaseURL: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", DefaultModel: "qwen-max", Reasoning: true, ContextWindow: 128000, MaxTokens: 32768},
-	"zai":              {ID: "zai", Name: "Z.ai / GLM", API: "openai-compatible", Auth: "bearer", BaseURL: "https://api.z.ai/api/paas/v4", DefaultModel: "glm-5.3", Reasoning: true, ContextWindow: 200000, MaxTokens: 32768},
-	"kimi":             {ID: "kimi", Name: "Moonshot / Kimi", API: "openai-compatible", Auth: "bearer", BaseURL: "https://api.moonshot.ai/v1", DefaultModel: "kimi-k2.5", Reasoning: true, ContextWindow: 256000, MaxTokens: 32768},
-	"ollama":           {ID: "ollama", Name: "Ollama (Local)", API: "openai-compatible", Auth: "none", BaseURL: "http://127.0.0.1:11434/v1", DefaultModel: "llama3.3", Reasoning: false, ContextWindow: 128000, MaxTokens: 16384},
-	"lmstudio":         {ID: "lmstudio", Name: "LM Studio (Local)", API: "openai-compatible", Auth: "none", BaseURL: "http://127.0.0.1:1234/v1", DefaultModel: "local-model", Reasoning: false, ContextWindow: 128000, MaxTokens: 16384},
-	"chatgpt":          {ID: "chatgpt", Name: "ChatGPT Subscription", API: "openai-responses", Auth: "chatgpt-oauth", BaseURL: auth.DefaultSIWCResourceURL, DefaultModel: "gpt-5.4", Reasoning: true, ContextWindow: 400000, MaxTokens: 128000},
+func transferCLIError(jsonOutput bool, err error) error {
+	if jsonOutput {
+		printCLIErrorJSON(err.Error())
+		return errSilent
+	}
+	return err
+}
+
+func transferJSONRequested(args []string) bool {
+	for _, arg := range args {
+		if arg == "--json" || arg == "-json" || arg == "--json=true" || arg == "-json=true" {
+			return true
+		}
+	}
+	return false
+}
+
+func cmdExportConfig(args []string) error {
+	fs := flag.NewFlagSet("export-config", flag.ContinueOnError)
+	if transferJSONRequested(args) {
+		fs.SetOutput(io.Discard)
+	}
+	cfgPath := fs.String("config", "", "Path to config.json vault")
+	format := fs.String("format", "json", "Output format: json or base64")
+	outPath := fs.String("out", "", "Write the redacted export to this file")
+	jsonOut := fs.Bool("json", false, "Emit a JSON result")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return transferCLIError(transferJSONRequested(args), err)
+	}
+	fail := func(err error) error { return transferCLIError(*jsonOut, err) }
+	if fs.NArg() != 0 {
+		return fail(errors.New("unexpected positional arguments"))
+	}
+	store, err := config.NewStore(*cfgPath)
+	if err != nil {
+		return fail(err)
+	}
+	data, err := store.ExportRedactedConfig(*format)
+	if err != nil {
+		return fail(err)
+	}
+	if *outPath != "" {
+		if info, lerr := os.Lstat(*outPath); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return fail(errors.New("export destination must not be a symlink"))
+		}
+		outAbs, outErr := filepath.Abs(*outPath)
+		cfgAbs, cfgErr := filepath.Abs(store.Path())
+		if outErr != nil || cfgErr != nil {
+			return fail(errors.New("invalid export or config path"))
+		}
+		sameExportPath := func(a, b string) bool {
+			if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+				return strings.EqualFold(a, b)
+			}
+			return a == b
+		}
+		cleanOut, cleanCfg := filepath.Clean(outAbs), filepath.Clean(cfgAbs)
+		same := sameExportPath(cleanOut, cleanCfg)
+		if outDir, err := filepath.EvalSymlinks(filepath.Dir(cleanOut)); err == nil {
+			if cfgDir, err := filepath.EvalSymlinks(filepath.Dir(cleanCfg)); err == nil {
+				same = same || sameExportPath(filepath.Join(outDir, filepath.Base(cleanOut)), filepath.Join(cfgDir, filepath.Base(cleanCfg)))
+			}
+		}
+		if outInfo, err := os.Stat(outAbs); err == nil {
+			if cfgInfo, err := os.Stat(cfgAbs); err == nil && os.SameFile(outInfo, cfgInfo) {
+				same = true
+			}
+		}
+		if same {
+			return fail(errors.New("export destination must not be the config vault"))
+		}
+		if err := os.WriteFile(*outPath, append(data, '\n'), 0600); err != nil {
+			return fail(err)
+		}
+		if *jsonOut {
+			b, _ := json.MarshalIndent(map[string]any{"ok": true, "format": *format, "out": *outPath}, "", "  ")
+			fmt.Println(string(b))
+		} else {
+			fmt.Printf("Exported redacted configuration to %s\n", *outPath)
+		}
+		return nil
+	}
+	if *jsonOut {
+		var payload any = json.RawMessage(data)
+		if strings.EqualFold(strings.TrimSpace(*format), "base64") {
+			payload = string(data)
+		}
+		b, _ := json.MarshalIndent(map[string]any{"ok": true, "data": payload}, "", "  ")
+		fmt.Println(string(b))
+	} else {
+		fmt.Println(string(data))
+	}
+	return nil
+}
+
+func cmdImportConfig(args []string) error {
+	fs := flag.NewFlagSet("import-config", flag.ContinueOnError)
+	if transferJSONRequested(args) {
+		fs.SetOutput(io.Discard)
+	}
+	cfgPath := fs.String("config", "", "Path to config.json vault")
+	filePath := fs.String("file", "", "Read JSON or base64 configuration from a file")
+	inlineData := fs.String("data", "", "JSON or base64 configuration data")
+	mode := fs.String("mode", "merge", "Import mode: merge or replace")
+	syncFlag := fs.Bool("sync", false, "Apply Antigravity sync after importing")
+	jsonOut := fs.Bool("json", false, "Emit a JSON result")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return transferCLIError(transferJSONRequested(args), err)
+	}
+	fail := func(err error) error { return transferCLIError(*jsonOut, err) }
+	if fs.NArg() != 0 || (*filePath == "") == (*inlineData == "") {
+		return fail(errors.New("specify exactly one of --file or --data"))
+	}
+	data := []byte(*inlineData)
+	if *filePath != "" {
+		file, err := os.Open(*filePath)
+		if err != nil {
+			return fail(err)
+		}
+		defer file.Close()
+		data, err = io.ReadAll(io.LimitReader(file, (2<<20)+1))
+		if err != nil {
+			return fail(err)
+		}
+	}
+	store, err := config.NewStore(*cfgPath)
+	if err != nil {
+		return fail(err)
+	}
+	updated, err := store.ImportConfig(data, *mode)
+	if err != nil {
+		return fail(err)
+	}
+	notifyGatewayReload(updated)
+	if *syncFlag {
+		if _, err := antigravity.ApplySync(updated); err != nil {
+			return fail(fmt.Errorf("configuration imported but sync failed: %w", err))
+		}
+	}
+	if *jsonOut {
+		b, _ := json.MarshalIndent(map[string]any{"ok": true, "mode": *mode, "synced": *syncFlag}, "", "  ")
+		fmt.Println(string(b))
+	} else {
+		fmt.Printf("Imported configuration (%s)\n", *mode)
+	}
+	return nil
+}
+
+func cmdPresets(args []string) error {
+	fs := flag.NewFlagSet("presets", flag.ContinueOnError)
+	if transferJSONRequested(args) {
+		fs.SetOutput(io.Discard)
+	}
+	jsonOut := fs.Bool("json", false, "Emit a JSON result")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return transferCLIError(transferJSONRequested(args), err)
+	}
+	if fs.NArg() != 0 {
+		return transferCLIError(*jsonOut, errors.New("unexpected positional arguments"))
+	}
+	presets := config.ProviderPresets()
+	keys := make([]string, 0, len(presets))
+	for key := range presets {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	if *jsonOut {
+		b, _ := json.MarshalIndent(map[string]any{"ok": true, "presets": keys}, "", "  ")
+		fmt.Println(string(b))
+	} else {
+		for _, key := range keys {
+			fmt.Println(key)
+		}
+	}
+	return nil
 }
 
 func cmdAddProvider(args []string) error {
-	fs := flag.NewFlagSet("add-provider", flag.ExitOnError)
+	fs := flag.NewFlagSet("add-provider", flag.ContinueOnError)
+	if transferJSONRequested(args) {
+		fs.SetOutput(io.Discard)
+	}
 	cfgPath := fs.String("config", "", "Path to config.json vault")
-	presetFlag := fs.String("preset", "", "Preset name (anthropic, openai, openai-responses, openrouter, deepseek, groq, together, fireworks, gemini, meta, qwen, zai, kimi, ollama, lmstudio, chatgpt)")
+	presetFlag := fs.String("preset", "", "Provider preset (for example: anthropic, openai, nvidia, mistral, ollama)")
 	idFlag := fs.String("id", "", "Provider ID")
 	nameFlag := fs.String("name", "", "Display name")
-	apiFlag := fs.String("api", "", "API dialect: anthropic-messages | openai-compatible | openai-responses")
+	apiFlag := fs.String("api", "", "API dialect: anthropic-messages | openai-compatible | openai-responses | kiro")
 	authFlag := fs.String("auth", "", "Auth type: apiKey | bearer | none | chatgpt-oauth")
 	baseURLFlag := fs.String("base-url", "", "Provider base URL")
+	accountIDFlag := fs.String("account-id", "", "Provider account ID (required for Workers AI)")
 	apiKeyFlag := fs.String("api-key", "", "API key literal (prefer --api-key-env when scripting)")
 	apiKeyEnvFlag := fs.String("api-key-env", "", "Environment variable name holding the API key")
 	modelFlag := fs.String("model", "", "Model ID to add (comma-separated for multiple)")
@@ -70,17 +260,32 @@ func cmdAddProvider(args []string) error {
 	ctxWindowFlag := fs.Int("context", 0, "Context window tokens")
 	maxTokFlag := fs.Int("max-tokens", 0, "Max output tokens")
 	rolesFlag := fs.String("roles", "", "Comma-separated roles: orchestrator,executor (default: both)")
+	reasoningFlag := fs.String("reasoning", "", "Reasoning support: auto|on|off (default: auto)")
+	effortsFlag := fs.String("efforts", "", "Comma-separated thinking levels: minimal,low,medium,high,xhigh,max,ultra")
+	defaultEffortFlag := fs.String("default-effort", "", "Default thinking level (must be in --efforts when set)")
+	thinkingModeFlag := fs.String("thinking-mode", "", "Thinking mode: enabled|off|anthropic-adaptive")
+	hiddenFlag := fs.Bool("hidden", false, "Keep the models routable but hide them from the Antigravity picker")
 	syncFlag := fs.Bool("sync", false, "Apply Antigravity sync after saving")
 	jsonOut := fs.Bool("json", false, "Emit JSON output")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return transferCLIError(transferJSONRequested(args), err)
+	}
+	fail := func(err error) error { return transferCLIError(*jsonOut, err) }
 
 	presetKey := strings.ToLower(strings.TrimSpace(*presetFlag))
 	if presetKey == "muse" || presetKey == "meta-muse" {
 		presetKey = "meta"
 	}
-	p, hasPreset := cliPresets[presetKey]
+	p, hasPreset := config.ProviderPresets()[presetKey]
 	if presetKey != "" && !hasPreset {
-		return fmt.Errorf("unknown preset %q (try: anthropic, openai, openai-responses, openrouter, deepseek, groq, together, fireworks, gemini, meta, qwen, zai, kimi, ollama, lmstudio, chatgpt)", *presetFlag)
+		return fail(fmt.Errorf("unknown preset %q (see /api/v1/presets for available providers)", *presetFlag))
+	}
+	var presetModel config.ModelConfig
+	if len(p.DefaultModels) > 0 {
+		presetModel = p.DefaultModels[0]
 	}
 
 	id := strings.TrimSpace(*idFlag)
@@ -88,7 +293,7 @@ func cmdAddProvider(args []string) error {
 		id = p.ID
 	}
 	if id == "" {
-		return errors.New("--id or --preset is required")
+		return fail(errors.New("--id or --preset is required"))
 	}
 
 	name := strings.TrimSpace(*nameFlag)
@@ -110,7 +315,7 @@ func cmdAddProvider(args []string) error {
 
 	authType := strings.TrimSpace(*authFlag)
 	if authType == "" {
-		authType = p.Auth
+		authType = p.AuthType
 	}
 	if authType == "" {
 		if api == "anthropic-messages" {
@@ -130,7 +335,7 @@ func cmdAddProvider(args []string) error {
 		envName := strings.TrimSpace(*apiKeyEnvFlag)
 		key = os.Getenv(envName)
 		if key == "" {
-			return fmt.Errorf("environment variable %q is unset or empty", envName)
+			return fail(fmt.Errorf("environment variable %q is unset or empty", envName))
 		}
 	}
 
@@ -143,24 +348,76 @@ func cmdAddProvider(args []string) error {
 		}
 	}
 
+	reasoningMode := strings.ToLower(strings.TrimSpace(*reasoningFlag))
+	switch reasoningMode {
+	case "", "auto", "on", "off":
+	default:
+		return fail(fmt.Errorf("--reasoning must be auto, on or off (got %q)", *reasoningFlag))
+	}
+	var efforts []string
+	validEfforts := map[string]bool{"minimal": true, "low": true, "medium": true, "high": true, "xhigh": true, "max": true, "ultra": true}
+	seenEfforts := map[string]bool{}
+	for _, e := range strings.Split(*effortsFlag, ",") {
+		lvl := strings.ToLower(strings.TrimSpace(e))
+		if lvl == "" {
+			continue
+		}
+		if !validEfforts[lvl] {
+			return fail(fmt.Errorf("--efforts contains unknown level %q", e))
+		}
+		if !seenEfforts[lvl] {
+			seenEfforts[lvl] = true
+			efforts = append(efforts, lvl)
+		}
+	}
+	defaultEffort := strings.ToLower(strings.TrimSpace(*defaultEffortFlag))
+	if defaultEffort != "" && !validEfforts[defaultEffort] {
+		return fail(fmt.Errorf("--default-effort must be one of minimal,low,medium,high,xhigh,max,ultra (got %q)", *defaultEffortFlag))
+	}
+	if defaultEffort != "" && len(efforts) > 0 && !seenEfforts[defaultEffort] {
+		return fail(fmt.Errorf("--default-effort %q is not listed in --efforts", defaultEffort))
+	}
+	// Without --efforts the model keeps the implicit low,medium,high ladder, so
+	// the default must sit on that ladder too.
+	if defaultEffort != "" && len(efforts) == 0 && defaultEffort != "low" && defaultEffort != "medium" && defaultEffort != "high" {
+		return fail(fmt.Errorf("--default-effort %q needs --efforts that includes it (default efforts are low,medium,high)", defaultEffort))
+	}
+	thinkingMode := strings.ToLower(strings.TrimSpace(*thinkingModeFlag))
+	if thinkingMode != "" && thinkingMode != "enabled" && thinkingMode != "off" && thinkingMode != "anthropic-adaptive" {
+		return fail(fmt.Errorf("--thinking-mode must be enabled, off or anthropic-adaptive (got %q)", *thinkingModeFlag))
+	}
+
+	if reasoningMode == "off" && (len(efforts) > 0 || defaultEffort != "" || thinkingMode != "") {
+		return fail(errors.New("--efforts/--default-effort/--thinking-mode require reasoning support (drop --reasoning off)"))
+	}
+
+	modelSupplied := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "model" {
+			modelSupplied = true
+		}
+	})
 	modelRaw := strings.TrimSpace(*modelFlag)
 	if modelRaw == "" {
-		modelRaw = p.DefaultModel
+		modelRaw = presetModel.ID
 	}
 	if modelRaw == "" {
-		return errors.New("--model is required when not using a preset")
+		if hasPreset {
+			return fail(errors.New("--model is required (preset has no default model)"))
+		}
+		return fail(errors.New("--model is required when not using a preset"))
 	}
 
 	ctxWin := *ctxWindowFlag
 	if ctxWin <= 0 {
-		ctxWin = p.ContextWindow
+		ctxWin = presetModel.ContextWindow
 		if ctxWin <= 0 {
 			ctxWin = 200000
 		}
 	}
 	maxOut := *maxTokFlag
 	if maxOut <= 0 {
-		maxOut = p.MaxTokens
+		maxOut = presetModel.MaxTokens
 		if maxOut <= 0 {
 			maxOut = 32768
 		}
@@ -168,61 +425,70 @@ func cmdAddProvider(args []string) error {
 
 	var models []config.ModelConfig
 	parts := strings.Split(modelRaw, ",")
-	for idx, rawID := range parts {
+	for _, rawID := range parts {
 		mid := strings.TrimSpace(rawID)
 		if mid == "" {
 			continue
 		}
-		alias := strings.ToLower(strings.ReplaceAll(mid, "/", "-"))
+		alias := config.SanitizeModelAlias(mid)
 		if len(parts) == 1 && strings.TrimSpace(*aliasFlag) != "" {
 			alias = strings.TrimSpace(*aliasFlag)
-		} else if idx > 0 {
-			alias = strings.ToLower(strings.ReplaceAll(mid, "/", "-"))
+			if strings.Contains(alias, "/") {
+				return fail(fmt.Errorf("--alias %q must not contain '/' (it would be read as provider/model)", alias))
+			}
 		}
-		inputs := append([]string{}, p.Inputs...)
-		if len(inputs) == 0 {
-			inputs = []string{"text"}
+		reasoning := presetModel.Reasoning || api == "anthropic-messages" || api == "openai-responses"
+		switch reasoningMode {
+		case "on":
+			reasoning = true
+		case "off":
+			reasoning = false
 		}
-		defaultMaxOut := p.DefaultMaxOut
-		if defaultMaxOut <= 0 {
-			defaultMaxOut = min(16384, maxOut)
-		} else if defaultMaxOut > maxOut {
-			defaultMaxOut = maxOut
+		if len(efforts) > 0 || defaultEffort != "" || thinkingMode != "" {
+			reasoning = true
 		}
 		mc := config.ModelConfig{
 			ID:            mid,
 			Alias:         alias,
 			Name:          mid,
 			Enabled:       true,
-			Inputs:        inputs,
-			Reasoning:     p.Reasoning || api == "anthropic-messages" || api == "openai-responses",
+			Hidden:        *hiddenFlag,
+			Inputs:        []string{"text"},
+			Reasoning:     reasoning,
 			ContextWindow: ctxWin,
 			MaxTokens:     maxOut,
-			DefaultMaxOut: defaultMaxOut,
+			DefaultMaxOut: min(16384, maxOut),
 			SupportsTools: true,
 			Roles:         roles,
 		}
+		if !modelSupplied && len(presetModel.Inputs) > 0 {
+			mc.Inputs = append([]string(nil), presetModel.Inputs...)
+		}
 		if mc.Reasoning {
-			efforts := append([]string{}, p.Efforts...)
-			if len(efforts) == 0 {
-				efforts = []string{"low", "medium", "high"}
-			}
-			defaultLevel := p.DefaultEffort
-			if defaultLevel == "" {
-				defaultLevel = "high"
-			}
 			mc.Thinking = config.ThinkingConfig{
 				Mode:         "anthropic-adaptive",
-				Efforts:      efforts,
-				DefaultLevel: defaultLevel,
+				Efforts:      []string{"low", "medium", "high"},
+				DefaultLevel: "high",
 			}
 		}
+		if thinkingMode != "" {
+			mc.Thinking.Mode = thinkingMode
+		}
+		if len(efforts) > 0 {
+			mc.Thinking.Efforts = append([]string(nil), efforts...)
+		}
+		if defaultEffort != "" {
+			mc.Thinking.DefaultLevel = defaultEffort
+		}
 		models = append(models, mc)
+	}
+	if len(models) == 0 {
+		return fail(errors.New("--model must contain at least one model ID"))
 	}
 
 	store, err := config.NewStore(*cfgPath)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	cfg := store.Get()
 
@@ -236,47 +502,50 @@ func cmdAddProvider(args []string) error {
 	dedupeProviderAliases(cfg, id, id, models)
 
 	prov := config.ProviderConfig{
-		ID:       id,
-		Name:     name,
-		Enabled:  true,
-		API:      api,
-		BaseURL:  baseURL,
-		AuthType: authType,
-		APIKey:   config.NewSecret(key),
-		Source:   src,
-		Models:   models,
+		ID:        id,
+		Name:      name,
+		Enabled:   true,
+		API:       api,
+		BaseURL:   baseURL,
+		AuthType:  authType,
+		APIKey:    config.NewSecret(key),
+		AccountID: strings.TrimSpace(*accountIDFlag),
+		Source:    src,
+		Models:    models,
 	}
 
-	replaced := false
+	var saved *config.ProviderConfig
 	for i := range cfg.Providers {
 		if cfg.Providers[i].ID == id {
-			if prov.APIKey.IsEmpty() && !cfg.Providers[i].APIKey.IsEmpty() {
-				prov.APIKey = cfg.Providers[i].APIKey
-			}
-			if len(prov.CustomHeaders) == 0 && len(cfg.Providers[i].CustomHeaders) > 0 {
-				prov.CustomHeaders = cfg.Providers[i].CustomHeaders
-			}
-			if prov.AccountID == "" && cfg.Providers[i].AccountID != "" {
-				prov.AccountID = cfg.Providers[i].AccountID
-			}
-			cfg.Providers[i] = prov
-			replaced = true
+			saved = &cfg.Providers[i]
 			break
 		}
 	}
-	if !replaced {
+	if saved != nil && prov.AccountID == "" {
+		prov.AccountID = saved.AccountID
+	}
+	if err := config.ResolveProviderCredentials(&prov, saved, true); err != nil {
+		return fail(err)
+	}
+	if saved != nil {
+		if config.SameBaseURLOrigin(prov.BaseURL, saved.BaseURL) {
+			prov.CustomHeaders = saved.CustomHeaders
+		}
+		*saved = prov
+	} else {
 		cfg.Providers = append(cfg.Providers, prov)
 	}
 
 	if err := store.Save(cfg); err != nil {
-		return err
+		return fail(err)
 	}
+	notifyGatewayReload(store.Get())
 
 	var syncSt *antigravity.SyncStatus
 	if *syncFlag {
 		st, serr := antigravity.ApplySync(store.Get())
 		if serr != nil {
-			return serr
+			return fail(serr)
 		}
 		syncSt = &st
 	}
@@ -312,7 +581,7 @@ func dedupeProviderAliases(cfg config.Config, excludeProviderID, prefix string, 
 		for _, m := range p.Models {
 			a := strings.TrimSpace(m.Alias)
 			if a == "" {
-				a = strings.ToLower(m.ID)
+				a = config.SanitizeModelAlias(m.ID)
 			}
 			used[a] = true
 		}
@@ -320,7 +589,7 @@ func dedupeProviderAliases(cfg config.Config, excludeProviderID, prefix string, 
 	for i := range models {
 		a := strings.TrimSpace(models[i].Alias)
 		if a == "" {
-			a = strings.ToLower(models[i].ID)
+			a = config.SanitizeModelAlias(models[i].ID)
 		}
 		if used[a] {
 			cand := a
@@ -346,15 +615,11 @@ type localDetected struct {
 }
 
 func probeLocalRuntimesDirect() []localDetected {
-	cands := []localDetected{
-		{ID: "ollama", Name: "Ollama (Local)", BaseURL: "http://127.0.0.1:11434/v1", API: "openai-compatible"},
-		{ID: "lmstudio", Name: "LM Studio (Local)", BaseURL: "http://127.0.0.1:1234/v1", API: "openai-compatible"},
-		{ID: "vllm", Name: "vLLM (Local)", BaseURL: "http://127.0.0.1:8000/v1", API: "openai-compatible"},
-		{ID: "llamacpp", Name: "llama.cpp (Local)", BaseURL: "http://127.0.0.1:8080/v1", API: "openai-compatible"},
-	}
+	cands := config.DefaultLocalRuntimes()
 	client := &http.Client{Timeout: 450 * time.Millisecond}
 	out := make([]localDetected, 0)
-	for _, c := range cands {
+	for _, cand := range cands {
+		c := localDetected{ID: cand.ID, Name: cand.Name, BaseURL: cand.BaseURL, API: cand.API}
 		resp, err := client.Get(c.BaseURL + "/models")
 		if err != nil {
 			continue
@@ -407,7 +672,7 @@ func cmdDetectLocal(args []string) error {
 			for _, mid := range rt.Models {
 				models = append(models, config.ModelConfig{
 					ID:            mid,
-					Alias:         strings.ToLower(strings.ReplaceAll(mid, ":", "-")),
+					Alias:         config.SanitizeModelAlias(mid),
 					Name:          mid,
 					Enabled:       true,
 					Inputs:        []string{"text"},
@@ -444,6 +709,7 @@ func cmdDetectLocal(args []string) error {
 		if err := store.Save(cfg); err != nil {
 			return err
 		}
+		notifyGatewayReload(store.Get())
 		if *syncFlag {
 			if _, serr := antigravity.ApplySync(store.Get()); serr != nil {
 				return serr
@@ -478,12 +744,22 @@ func cmdTestTools(args []string) error {
 	jsonOut := fs.Bool("json", false, "Emit JSON output")
 	_ = fs.Parse(args)
 
+	// fail reports once, in the caller's chosen format, and always exits
+	// non-zero (a --json run used to print an error object and exit 0).
+	fail := func(msg string) error {
+		if *jsonOut {
+			printCLIErrorJSON(msg)
+			return errSilent
+		}
+		return errors.New(msg)
+	}
+
 	if strings.TrimSpace(*providerID) == "" {
-		return errors.New("--provider is required")
+		return fail("--provider is required")
 	}
 	store, err := config.NewStore(*cfgPath)
 	if err != nil {
-		return err
+		return fail(err.Error())
 	}
 	base := antigravity.EndpointBase(store.Get())
 	payload, _ := json.Marshal(map[string]string{
@@ -493,16 +769,34 @@ func cmdTestTools(args []string) error {
 	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Post(base+"/api/v1/providers/test-tools", "application/json", bytes.NewReader(payload))
 	if err != nil {
-		return fmt.Errorf("gateway offline at %s (start with `agy-byom serve`): %w", base, err)
+		return fail(fmt.Sprintf("gateway offline at %s (start with `agy-byom serve`): %v", base, err))
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	var out map[string]any
+	decodeErr := json.Unmarshal(raw, &out)
 	if *jsonOut {
+		if decodeErr != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			// Keep stdout a single JSON object even when the gateway answered
+			// with HTML, plain text or an error status.
+			msg := fmt.Sprintf("gateway at %s returned HTTP %d", base, resp.StatusCode)
+			if e, _ := out["error"].(string); e != "" {
+				msg += ": " + e
+			} else if decodeErr != nil {
+				msg += " with a non-JSON body"
+			}
+			printCLIErrorJSON(msg)
+			return errSilent
+		}
 		fmt.Println(string(raw))
+		if ok, _ := out["ok"].(bool); !ok {
+			return errSilent
+		}
 		return nil
 	}
-	var out map[string]any
-	_ = json.Unmarshal(raw, &out)
+	if decodeErr != nil {
+		return fmt.Errorf("gateway at %s returned HTTP %d with a non-JSON body", base, resp.StatusCode)
+	}
 	if ok, _ := out["ok"].(bool); ok {
 		fmt.Printf("✓ Tool-calling probe passed for %v/%v (%vms, called %v)\n", out["providerId"], out["modelId"], out["latencyMs"], out["toolName"])
 		return nil
@@ -510,13 +804,131 @@ func cmdTestTools(args []string) error {
 	return fmt.Errorf("tool-calling probe failed: %v", out["error"])
 }
 
-func cmdChatGPT(args []string) error {
-	if len(args) == 0 {
-		return errors.New("usage: agy-byom chatgpt <login|import-codex|status|models|pool|enable|disable|reset-cooldown|use|logout>")
-	}
-	sub := args[0]
-	rest := args[1:]
+func printChatGPTUsage() {
+	fmt.Print(`Usage: agy-byom chatgpt <subcommand> [flags]
 
+Subcommands:
+  login [--mode codex|siwc] [--account id]   Sign in to ChatGPT in a browser
+  import-codex [--file path]                 Import an existing Codex CLI login (~/.codex/auth.json)
+  status                                     List accounts, pool strategy & cooldowns
+  models [--add] [--sync] [--account id]     List subscription models; --add saves them as provider chatgpt-sub
+  pool [--strategy fill-first|round-robin] [--sticky n]
+  enable|disable <account id>                Include/exclude an account in the pool
+  reset-cooldown [account id]                Clear one account's cooldown (or all)
+  use --account id                           Make an account the active one
+  logout --account id                        Remove an account
+
+Flags (accepted before or after the subcommand and its positional arguments):
+  --config path   Path to config.json vault
+  --json          Emit machine-readable JSON
+  -h, --help      Show this help
+`)
+}
+
+// splitFlagArgs separates flags from positional arguments so a FlagSet can be
+// parsed even when the user puts flags last (`chatgpt enable acc-1 --json`),
+// which flag.Parse alone stops at. Flag values may be "--name=value" or
+// "--name value"; the FlagSet tells us which flags take a value.
+func splitFlagArgs(fs *flag.FlagSet, args []string) (flags, positional []string) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if len(a) < 2 || !strings.HasPrefix(a, "-") {
+			positional = append(positional, a)
+			continue
+		}
+		flags = append(flags, a)
+		name := strings.TrimLeft(a, "-")
+		if strings.Contains(name, "=") {
+			continue
+		}
+		f := fs.Lookup(name)
+		if f == nil {
+			// Unknown flag: let flag.Parse produce the error.
+			continue
+		}
+		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			continue
+		}
+		if i+1 < len(args) {
+			i++
+			flags = append(flags, args[i])
+		}
+	}
+	return flags, positional
+}
+
+// mergeChatGPTModels folds freshly fetched subscription models into the ones
+// already saved on chatgpt-sub. Upstream metadata (context window, reasoning,
+// efforts, inputs) is refreshed, but the user's curation — enabled, alias,
+// roles, name, tags, priority and a chosen default effort — survives, and
+// configured models the subscription stopped listing are kept rather than
+// silently dropped.
+func mergeChatGPTModels(fetched []config.ModelConfig, existing *config.ProviderConfig) []config.ModelConfig {
+	if existing == nil {
+		return fetched
+	}
+	byID := make(map[string]config.ModelConfig, len(existing.Models))
+	for _, m := range existing.Models {
+		byID[m.ID] = m
+	}
+	out := make([]config.ModelConfig, 0, len(fetched)+len(existing.Models))
+	seen := make(map[string]bool, len(fetched))
+	for _, m := range fetched {
+		seen[m.ID] = true
+		if old, ok := byID[m.ID]; ok {
+			m.Enabled = old.Enabled
+			if strings.TrimSpace(old.Alias) != "" {
+				m.Alias = old.Alias
+			}
+			if len(old.Roles) > 0 {
+				m.Roles = append([]string(nil), old.Roles...)
+			}
+			if strings.TrimSpace(old.Name) != "" {
+				m.Name = old.Name
+			}
+			if len(old.Tags) > 0 {
+				m.Tags = append([]string(nil), old.Tags...)
+			}
+			if old.Priority != 0 {
+				m.Priority = old.Priority
+			}
+			if old.SupportsTools {
+				m.SupportsTools = true
+			}
+			// Keep a user-chosen effort only while upstream still offers it.
+			if lvl := strings.TrimSpace(old.Thinking.DefaultLevel); lvl != "" {
+				for _, e := range m.Thinking.Efforts {
+					if strings.EqualFold(e, lvl) {
+						m.Thinking.DefaultLevel = lvl
+						break
+					}
+				}
+			}
+			if old.ContextWindow > m.ContextWindow {
+				m.ContextWindow = old.ContextWindow
+			}
+			if old.MaxTokens > m.MaxTokens {
+				m.MaxTokens = old.MaxTokens
+			}
+			if old.DefaultMaxOut > 0 {
+				m.DefaultMaxOut = min(old.DefaultMaxOut, m.MaxTokens)
+			}
+		}
+		out = append(out, m)
+	}
+	for _, m := range existing.Models {
+		if !seen[m.ID] {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+func cmdChatGPT(args []string) error {
 	fs := flag.NewFlagSet("chatgpt", flag.ExitOnError)
 	cfgPath := fs.String("config", "", "Path to config.json vault")
 	accountID := fs.String("account", "", "ChatGPT account ID")
@@ -527,13 +939,34 @@ func cmdChatGPT(args []string) error {
 	jsonOut := fs.Bool("json", false, "Emit JSON output")
 	strategyFlag := fs.String("strategy", "", "Pool strategy: fill-first or round-robin")
 	stickyFlag := fs.Int("sticky", 0, "Round-robin sticky limit (consecutive uses per account, 1..50)")
-	_ = fs.Parse(rest)
+
+	flagArgs, positional := splitFlagArgs(fs, args)
+	for _, a := range args {
+		if a == "--help" || a == "-h" {
+			printChatGPTUsage()
+			return nil
+		}
+	}
+	if len(positional) == 0 {
+		printChatGPTUsage()
+		return nil
+	}
+	sub := positional[0]
+	if sub == "help" {
+		printChatGPTUsage()
+		return nil
+	}
+	_ = fs.Parse(append(flagArgs, positional[1:]...))
 
 	store, err := config.NewStore(*cfgPath)
 	if err != nil {
 		return err
 	}
-	mgr := auth.NewSIWCManager(auth.DefaultChatGPTAccountsPath(filepath.Dir(store.Path())), nil)
+	httpClient := &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: config.NewOutboundTransport(func() string { return store.Get().Server.ProxyURL }, 30*time.Second),
+	}
+	mgr := auth.NewSIWCManager(auth.DefaultChatGPTAccountsPath(filepath.Dir(store.Path())), httpClient)
 
 	switch sub {
 	case "login":
@@ -742,6 +1175,13 @@ func cmdChatGPT(args []string) error {
 		}
 		if *addFlag && len(infos) > 0 {
 			cfg := store.Get()
+			var existing *config.ProviderConfig
+			for i := range cfg.Providers {
+				if cfg.Providers[i].ID == "chatgpt-sub" {
+					existing = &cfg.Providers[i]
+					break
+				}
+			}
 			models := make([]config.ModelConfig, 0, len(infos))
 			for _, m := range infos {
 				ctxWindow := m.ContextWindow
@@ -761,12 +1201,16 @@ func cmdChatGPT(args []string) error {
 					inputs = []string{"text", "image"}
 				}
 				models = append(models, config.ModelConfig{
-					ID: m.ID, Alias: strings.ToLower(m.ID), Name: m.Name, Enabled: true,
+					ID: m.ID, Alias: config.SanitizeModelAlias(m.ID), Name: m.Name, Enabled: true,
 					Inputs: inputs, Reasoning: m.Reasoning,
 					Thinking:      config.ThinkingConfig{Mode: "anthropic-adaptive", Efforts: efforts, DefaultLevel: defaultLevel},
 					ContextWindow: ctxWindow, MaxTokens: 128000, DefaultMaxOut: 16384, SupportsTools: true,
 				})
 			}
+			// A refresh must not undo the user's curation: keep enabled/alias/
+			// roles (and name/tags/priority) of models already configured, and
+			// keep configured models the subscription no longer lists.
+			models = mergeChatGPTModels(models, existing)
 			dedupeProviderAliases(cfg, "chatgpt-sub", "chatgpt", models)
 			// Default to pool mode (all enabled accounts rotate); an explicit
 			// --account pins the provider to that single account.
@@ -779,20 +1223,19 @@ func cmdChatGPT(args []string) error {
 				API: "openai-responses", BaseURL: baseURL,
 				AuthType: "chatgpt-oauth", AccountID: pinnedAccount, Source: "chatgpt", Models: models,
 			}
-			replaced := false
-			for i := range cfg.Providers {
-				if cfg.Providers[i].ID == "chatgpt-sub" {
-					cfg.Providers[i] = prov
-					replaced = true
-					break
-				}
+			if existing != nil {
+				prov.Name = existing.Name
+				prov.CustomHeaders = existing.CustomHeaders
 			}
-			if !replaced {
+			if existing != nil {
+				*existing = prov
+			} else {
 				cfg.Providers = append(cfg.Providers, prov)
 			}
 			if err := store.Save(cfg); err != nil {
 				return err
 			}
+			notifyGatewayReload(store.Get())
 			if *syncFlag {
 				if _, serr := antigravity.ApplySync(store.Get()); serr != nil {
 					return serr

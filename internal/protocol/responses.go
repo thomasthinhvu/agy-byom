@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -13,6 +15,7 @@ const responsesSignaturePrefix = "agy-openai-reasoning-v1:"
 
 // ResponsesRequest models an OpenAI Responses API (/v1/responses) request.
 type ResponsesRequest struct {
+	ServiceTier       string              `json:"service_tier,omitempty"`
 	Model             string              `json:"model"`
 	Instructions      string              `json:"instructions,omitempty"`
 	Input             []any               `json:"input"`
@@ -69,6 +72,7 @@ type ResponsesFunctionOutputItem struct {
 }
 
 type ResponsesObject struct {
+	ServiceTier       string                   `json:"service_tier,omitempty"`
 	ID                string                   `json:"id"`
 	Model             string                   `json:"model"`
 	Status            string                   `json:"status"`
@@ -114,7 +118,8 @@ type ResponsesUsage struct {
 }
 
 type ResponsesInputTokensDetail struct {
-	CachedTokens int `json:"cached_tokens"`
+	CachedTokens     int `json:"cached_tokens"`
+	CacheWriteTokens int `json:"cache_write_tokens,omitempty"`
 }
 
 type ResponsesOutputTokensDetail struct {
@@ -130,15 +135,39 @@ type ResponsesStreamEvent struct {
 
 type ResponsesOptions struct {
 	TranslateOptions
-	OfficialOpenAI bool // Enables prompt_cache_key and reasoning.encrypted_content
-	Subscription   bool // ChatGPT subscription (siwc): leading developer message, no max_output_tokens
-	CodexBackend   bool // ChatGPT Codex backend: stream-only, typed message items, strict schema validation
-	AllowMaxEffort bool // Preserves "max" reasoning effort instead of clamping to "xhigh" (e.g., Meta Model API)
+	OfficialOpenAI   bool // Enables prompt_cache_key and reasoning.encrypted_content
+	Subscription     bool // ChatGPT subscription (siwc): leading developer message, no max_output_tokens
+	CodexBackend     bool // ChatGPT Codex backend: stream-only, typed message items, strict schema validation
+	ClampToSupported bool // Clamp non-direct fallback efforts to the model's declared capabilities
+	AllowMaxEffort   bool // Preserve "max" reasoning effort (e.g., Meta Model API)
 }
 
 type responsesReplaySig struct {
 	Call   json.RawMessage   `json:"call"`
 	Prefix []json.RawMessage `json:"prefix,omitempty"`
+}
+
+var gptGeneration = regexp.MustCompile(`^gpt-([1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?(?:-[a-z0-9]+)*$`)
+
+// Starting with GPT-6.2, instructions follow input outside the cacheable prefix.
+// Keep pre-release 6.2 aliases on their original dialect.
+func usesDeveloperPrefix(model string) bool {
+	v := gptGeneration.FindStringSubmatch(model)
+	if v == nil {
+		return false
+	}
+	major, err := strconv.Atoi(v[1])
+	if err != nil {
+		return false
+	}
+	if major != 6 {
+		return major > 6
+	}
+	minor, err := strconv.Atoi(v[2])
+	if err != nil {
+		return false
+	}
+	return minor > 2 || (minor == 2 && !strings.HasSuffix(model, "-preview"))
 }
 
 // GeminiToResponses translates a Gemini GenerateContentRequest into an OpenAI
@@ -158,51 +187,40 @@ func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesReq
 		Store:  &storeFalse,
 		Stream: opts.Stream,
 	}
-	if opts.CodexBackend {
-		// The Codex backend only accepts streaming requests; unary callers
-		// collect the SSE stream (CollectResponsesSSE).
+	if opts.Subscription || opts.CodexBackend {
+		// Both ChatGPT HTTP dialects require stream=true even for unary callers.
 		out.Stream = true
-	}
-
-	if !opts.Subscription && !opts.CodexBackend {
-		maxOut := opts.Model.DefaultMaxOut
-		if maxOut <= 0 {
-			maxOut = 16384
-		}
-		if req.GenerationConfig != nil && req.GenerationConfig.MaxOutputTokens > 0 {
-			maxOut = req.GenerationConfig.MaxOutputTokens
-		}
-		if opts.Model.MaxTokens > 0 && maxOut > opts.Model.MaxTokens {
-			maxOut = opts.Model.MaxTokens
-		}
-		out.MaxOutputTokens = maxOut
+	} else {
+		out.MaxOutputTokens = resolveMaxOutputTokens(req, opts.TranslateOptions)
 	}
 
 	var input []any
+	var developerPrefix string
 
-	// 1. System prompt
+	// 1. Keep the IDE instruction before model-specific guidance.
+	var systemTexts []string
 	if sys := req.EffectiveSystem(); sys != nil {
-		var texts []string
 		for _, p := range sys.Parts {
 			if strings.TrimSpace(p.Text) != "" {
-				texts = append(texts, p.Text)
+				systemTexts = append(systemTexts, p.Text)
 			}
 		}
-		if len(texts) > 0 {
-			joined := strings.Join(texts, "\n\n")
-			switch {
-			case opts.CodexBackend:
-				// Codex requires non-empty instructions; system text goes here.
-				out.Instructions = joined
-			case opts.Subscription:
-				// ChatGPT subscription caches leading developer messages cleanly
-				input = append(input, ResponsesInputMessage{
-					Role:    "developer",
-					Content: joined,
-				})
-			default:
-				out.Instructions = joined
-			}
+	}
+	if prompt := strings.TrimSpace(opts.Model.SystemPrompt); prompt != "" {
+		systemTexts = append(systemTexts, prompt)
+	}
+	if len(systemTexts) > 0 {
+		joined := strings.Join(systemTexts, "\n\n")
+		switch {
+		case opts.CodexBackend && opts.PromptCache && !opts.SkipCache && usesDeveloperPrefix(opts.Model.ID):
+			developerPrefix = joined
+		case opts.CodexBackend:
+			out.Instructions = joined
+		case opts.Subscription:
+			// ChatGPT subscription caches leading developer messages cleanly
+			input = append(input, ResponsesInputMessage{Role: "developer", Content: joined})
+		default:
+			out.Instructions = joined
 		}
 	}
 	if opts.CodexBackend && strings.TrimSpace(out.Instructions) == "" {
@@ -275,33 +293,85 @@ func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesReq
 		}
 		var textParts []string
 		var multiParts []ResponsesInputPart
+		var toolTextParts []string
+		var toolMultiParts []ResponsesInputPart
 		var toolOutputs []ResponsesFunctionOutputItem
 		hasMedia := false
+		toolHasMedia := false
+		var appendPartTo func(GeminiPart, int, string, func(string), func(ResponsesInputPart))
+		appendPartTo = func(p GeminiPart, depth int, textRole string, addText func(string), addImage func(ResponsesInputPart)) {
+			switch {
+			case p.Thought:
+				return
+			case p.FunctionResponse != nil:
+				if len(p.FunctionResponse.Response) > 0 {
+					addText(serializeToolResponse(p.FunctionResponse.Response))
+				}
+				if depth < 4 {
+					for _, nested := range p.FunctionResponse.Parts {
+						appendPartTo(nested, depth+1, textRole, addText, addImage)
+					}
+				}
+			case p.InlineData != nil && isMimePrefix(p.InlineData.MimeType, "image/") && opts.Model.SupportsMedia("image"):
+				addImage(ResponsesInputPart{Type: "input_image", ImageURL: fmt.Sprintf("data:%s;base64,%s", p.InlineData.MimeType, p.InlineData.Data), Detail: "auto"})
+			case p.InlineData != nil:
+				addText(fmt.Sprintf("[Attached inline media (%s) — not supported by selected model or transport]", p.InlineData.MimeType))
+			case p.FileData != nil && strings.TrimSpace(p.FileData.FileURI) == "":
+				return
+			case p.FileData != nil && isMimePrefix(p.FileData.MimeType, "image/") && opts.Model.SupportsMedia("image") && strings.TrimSpace(p.FileData.FileURI) != "":
+				addImage(ResponsesInputPart{Type: "input_image", ImageURL: p.FileData.FileURI, Detail: "auto"})
+			case p.FileData != nil:
+				addText(fmt.Sprintf("[Attached file (%s) — not supported by selected model or transport]", p.FileData.MimeType))
+			case p.Text != "":
+				addText(p.Text)
+			}
+		}
+		addMainPart := func(p GeminiPart) {
+			appendPartTo(p, 0, role, func(text string) {
+				textParts = append(textParts, text)
+				multiParts = append(multiParts, ResponsesInputPart{Type: inputPartTypeForRole(role), Text: text})
+			}, func(part ResponsesInputPart) {
+				hasMedia = true
+				multiParts = append(multiParts, part)
+			})
+		}
+		addToolPart := func(p GeminiPart) {
+			appendPartTo(p, 1, "user", func(text string) {
+				toolTextParts = append(toolTextParts, text)
+				toolMultiParts = append(toolMultiParts, ResponsesInputPart{Type: "input_text", Text: text})
+			}, func(part ResponsesInputPart) {
+				toolHasMedia = true
+				toolMultiParts = append(toolMultiParts, part)
+			})
+		}
 
-		flushBufferedMessage := func() {
-			if hasMedia && len(multiParts) > 0 {
+		flushMsg := func(msgRole string, texts []string, parts []ResponsesInputPart, media bool) {
+			if media && len(parts) > 0 {
 				msg := ResponsesInputMessage{
-					Role:    role,
-					Content: multiParts,
+					Role:    msgRole,
+					Content: parts,
 				}
 				if opts.CodexBackend {
 					msg.Type = "message"
 				}
 				input = append(input, msg)
-			} else if len(textParts) > 0 {
-				msg := ResponsesInputMessage{Role: role}
+			} else if len(texts) > 0 {
+				msg := ResponsesInputMessage{Role: msgRole}
 				if opts.CodexBackend {
 					msg.Type = "message"
-					parts := make([]ResponsesInputPart, 0, len(textParts))
-					for _, t := range textParts {
-						parts = append(parts, ResponsesInputPart{Type: inputPartTypeForRole(role), Text: t})
+					codexParts := make([]ResponsesInputPart, 0, len(texts))
+					for _, t := range texts {
+						codexParts = append(codexParts, ResponsesInputPart{Type: inputPartTypeForRole(msgRole), Text: t})
 					}
-					msg.Content = parts
+					msg.Content = codexParts
 				} else {
-					msg.Content = strings.Join(textParts, "\n")
+					msg.Content = strings.Join(texts, "\n")
 				}
 				input = append(input, msg)
 			}
+		}
+		flushBufferedMessage := func() {
+			flushMsg(role, textParts, multiParts, hasMedia)
 			textParts = nil
 			multiParts = nil
 			hasMedia = false
@@ -382,45 +452,28 @@ func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesReq
 					CallID: cid,
 					Output: serializeToolResponse(p.FunctionResponse.Response),
 				})
-
-			case p.InlineData != nil && isMimePrefix(p.InlineData.MimeType, "image/"):
-				hasMedia = true
-				partType := "input_image"
-				multiParts = append(multiParts, ResponsesInputPart{
-					Type:     partType,
-					ImageURL: fmt.Sprintf("data:%s;base64,%s", p.InlineData.MimeType, p.InlineData.Data),
-					Detail:   "auto",
-				})
-
-			case p.InlineData != nil:
-				note := fmt.Sprintf("[Attached inline media (%s, %d base64 bytes) — not supported by OpenAI Responses transport]", p.InlineData.MimeType, len(p.InlineData.Data))
-				textParts = append(textParts, note)
-				multiParts = append(multiParts, ResponsesInputPart{Type: inputPartTypeForRole(role), Text: note})
-
-			case p.FileData != nil:
-				if isMimePrefix(p.FileData.MimeType, "image/") && strings.TrimSpace(p.FileData.FileURI) != "" {
-					hasMedia = true
-					multiParts = append(multiParts, ResponsesInputPart{
-						Type:     "input_image",
-						ImageURL: p.FileData.FileURI,
-						Detail:   "auto",
-					})
-				} else if strings.TrimSpace(p.FileData.FileURI) != "" {
-					note := fmt.Sprintf("[Attached file (%s): %s]", p.FileData.MimeType, p.FileData.FileURI)
-					textParts = append(textParts, note)
-					multiParts = append(multiParts, ResponsesInputPart{Type: inputPartTypeForRole(role), Text: note})
+				for _, nested := range p.FunctionResponse.Parts {
+					addToolPart(nested)
 				}
 
-			case p.Text != "":
-				textParts = append(textParts, p.Text)
-				multiParts = append(multiParts, ResponsesInputPart{Type: inputPartTypeForRole(role), Text: p.Text})
+			default:
+				addMainPart(p)
 			}
 		}
 
-		flushBufferedMessage()
+		if len(toolOutputs) == 0 || role != "user" {
+			flushBufferedMessage()
+		}
 		for _, to := range toolOutputs {
 			input = append(input, to)
 		}
+		if len(toolOutputs) > 0 && role == "user" {
+			toolTextParts = append(textParts, toolTextParts...)
+			toolMultiParts = append(multiParts, toolMultiParts...)
+			toolHasMedia = hasMedia || toolHasMedia
+			textParts, multiParts, hasMedia = nil, nil, false
+		}
+		flushMsg("user", toolTextParts, toolMultiParts, toolHasMedia)
 	}
 
 	input = sanitizeResponsesInput(input)
@@ -435,6 +488,12 @@ func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesReq
 		}
 		input = append(input, fallback)
 	}
+	if developerPrefix != "" && developerPrefix != out.Instructions {
+		prefix := ResponsesInputMessage{Type: "message", Role: "developer", Content: []ResponsesInputPart{
+			{Type: "input_text", Text: developerPrefix},
+		}}
+		input = append([]any{prefix}, input...)
+	}
 	out.Input = input
 
 	if !opts.Subscription && !opts.CodexBackend && req.GenerationConfig != nil {
@@ -442,16 +501,23 @@ func GeminiToResponses(req *GeminiRequest, opts ResponsesOptions) (*ResponsesReq
 		out.TopP = req.GenerationConfig.TopP
 	}
 
-	if opts.Model.Reasoning && !strings.EqualFold(opts.Model.Thinking.Mode, "off") {
-		effort := opts.EffortOverride
+	if opts.Model.Reasoning && !thinkingOff(opts.Model.Thinking.Mode) {
+		effort := strings.ToLower(strings.TrimSpace(opts.EffortOverride))
 		if effort == "" && req.GenerationConfig != nil && req.GenerationConfig.ThinkingConfig != nil {
 			effort = strings.ToLower(strings.TrimSpace(req.GenerationConfig.ThinkingConfig.ThinkingLevel))
 		}
 		if effort == "" {
-			effort = opts.Model.Thinking.DefaultLevel
+			effort = strings.ToLower(strings.TrimSpace(opts.Model.Thinking.DefaultLevel))
 		}
 		if effort != "" && !strings.EqualFold(effort, "off") {
-			out.Reasoning = &ResponsesReasoning{Effort: mapResponsesEffortFor(effort, opts.AllowMaxEffort)}
+			if opts.CodexBackend {
+				effort = clampEffort(effort, codexSupportedEfforts(opts.Model.Thinking.Efforts))
+			} else if opts.OfficialOpenAI && !opts.AllowMaxEffort {
+				effort = clampEffort(effort, officialOpenAIResponsesEfforts(opts.Model.Thinking.Efforts))
+			} else if opts.ClampToSupported {
+				effort = clampEffort(effort, responsesSupportedEfforts(opts.Model.Thinking.Efforts))
+			}
+			out.Reasoning = &ResponsesReasoning{Effort: mapResponsesEffort(effort)}
 			if opts.CodexBackend && out.Reasoning.Effort != "none" {
 				out.Reasoning.Summary = "auto"
 			}
@@ -484,6 +550,14 @@ func inputPartTypeForRole(role string) string {
 func sanitizeCodexReplayItems(items []any) []any {
 	out := make([]any, 0, len(items))
 	for _, it := range items {
+		if msg, ok := it.(ResponsesInputMessage); ok {
+			if s, ok := msg.Content.(string); ok {
+				msg.Type = "message"
+				msg.Content = []ResponsesInputPart{{Type: inputPartTypeForRole(msg.Role), Text: s}}
+			}
+			out = append(out, msg)
+			continue
+		}
 		m, ok := it.(map[string]any)
 		if !ok {
 			out = append(out, it)
@@ -547,51 +621,108 @@ func responsesPrefixHasMessage(prefix []json.RawMessage) bool {
 
 // sanitizeResponsesInput strips orphaned function_call items (without a matching
 // function_call_output) and orphaned function_call_output items (without a
-// preceding function_call) so cancelled or truncated turns never trigger HTTP 400.
+// preceding function_call), and demotes duplicate function_call_output items
+// for the same call_id to user text so cancelled or truncated turns never trigger HTTP 400.
 func sanitizeResponsesInput(items []any) []any {
-	extractCallMeta := func(item any) (typ string, callID string) {
+	extractCallMeta := func(item any) (typ, callID, output string) {
 		switch v := item.(type) {
 		case ResponsesFunctionCallItem:
-			return "function_call", v.CallID
+			return "function_call", v.CallID, ""
 		case ResponsesFunctionOutputItem:
-			return "function_call_output", v.CallID
+			return "function_call_output", v.CallID, v.Output
 		case map[string]any:
 			t, _ := v["type"].(string)
 			c, _ := v["call_id"].(string)
-			return t, c
+			var outStr string
+			if s, ok := v["output"].(string); ok {
+				outStr = s
+			} else if v["output"] != nil {
+				raw, _ := json.Marshal(v["output"])
+				outStr = string(raw)
+			}
+			return t, c, outStr
 		}
-		return "", ""
+		return "", "", ""
 	}
 	hasOutput := make(map[string]bool)
 	hasCall := make(map[string]bool)
 	for _, it := range items {
-		t, cid := extractCallMeta(it)
+		t, cid, _ := extractCallMeta(it)
 		if t == "function_call" && cid != "" {
 			hasCall[cid] = true
 		} else if t == "function_call_output" && cid != "" {
 			hasOutput[cid] = true
 		}
 	}
+	seenOutput := make(map[string]bool)
 	out := make([]any, 0, len(items))
 	for _, it := range items {
-		t, cid := extractCallMeta(it)
+		t, cid, output := extractCallMeta(it)
 		if t == "function_call" && !hasOutput[cid] {
 			continue
 		}
-		if t == "function_call_output" && !hasCall[cid] {
-			continue
+		if t == "function_call_output" {
+			if !hasCall[cid] {
+				continue
+			}
+			if seenOutput[cid] {
+				out = append(out, ResponsesInputMessage{
+					Role:    "user",
+					Content: "[Earlier tool result]\n" + truncate(output, 8000),
+				})
+				continue
+			}
+			seenOutput[cid] = true
 		}
 		out = append(out, it)
 	}
 	return out
 }
 
-func mapResponsesEffort(effort string) string {
-	return mapResponsesEffortFor(effort, false)
+func filterSupportedEfforts(configured []string, allowed map[string]bool, fallback []string) []string {
+	out := make([]string, 0, len(configured))
+	seen := make(map[string]bool, len(configured))
+	for _, effort := range configured {
+		name := strings.ToLower(strings.TrimSpace(effort))
+		if allowed[name] && !seen[name] {
+			out = append(out, name)
+			seen[name] = true
+		}
+	}
+	if len(out) == 0 {
+		return fallback
+	}
+	return out
 }
 
-func mapResponsesEffortFor(effort string, allowMax bool) string {
+// codexSupportedEfforts narrows the configured effort list to values accepted
+// by the ChatGPT Codex backend. It rejects minimal and ultra, then clamps them
+// onto the nearest supported effort.
+func codexSupportedEfforts(configured []string) []string {
+	return filterSupportedEfforts(configured, map[string]bool{
+		"low": true, "medium": true, "high": true, "xhigh": true, "max": true,
+	}, []string{"low", "medium", "high", "xhigh"})
+}
+
+// officialOpenAIResponsesEfforts narrows configured efforts to the values
+// accepted by api.openai.com/v1/responses, rejecting max and ultra.
+func officialOpenAIResponsesEfforts(configured []string) []string {
+	return filterSupportedEfforts(configured, map[string]bool{
+		"none": true, "minimal": true, "low": true, "medium": true, "high": true, "xhigh": true,
+	}, []string{"none", "minimal", "low", "medium", "high", "xhigh"})
+}
+
+func responsesSupportedEfforts(configured []string) []string {
+	return filterSupportedEfforts(configured, map[string]bool{
+		"none": true, "minimal": true, "low": true, "medium": true, "high": true,
+		"xhigh": true, "max": true, "ultra": true,
+	}, []string{"none", "minimal", "low", "medium", "high", "xhigh"})
+}
+
+func mapResponsesEffort(effort string) string {
 	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "none":
+		return "none"
 	case "minimal":
 		return "minimal"
 	case "low":
@@ -600,11 +731,8 @@ func mapResponsesEffortFor(effort string, allowMax bool) string {
 		return "medium"
 	case "xhigh":
 		return "xhigh"
-	case "max":
-		if allowMax {
-			return "max"
-		}
-		return "xhigh"
+	case "max", "ultra":
+		return strings.ToLower(strings.TrimSpace(effort))
 	default:
 		return "high"
 	}
@@ -646,13 +774,11 @@ func decodeResponsesReplaySig(sig string) (*responsesReplaySig, bool) {
 	return &out, true
 }
 
-func ResponsesUnaryToGemini(resp *ResponsesObject, modelLabel string, officialOpenAI bool, caches ...*ReplayCache) (*GeminiResponse, UsageSnapshot, error) {
+// ResponsesUnaryToGemini converts a completed Responses object to Gemini.
+// Optional trailing arguments: a *ReplayCache and/or a *ToolResponseContext.
+func ResponsesUnaryToGemini(resp *ResponsesObject, modelLabel string, officialOpenAI bool, extras ...any) (*GeminiResponse, UsageSnapshot, error) {
 	usage := extractResponsesUsage(resp)
-	cache := DefaultReplayCache
-	if len(caches) > 0 && caches[0] != nil {
-		cache = caches[0]
-	}
-	parts, finish, err := extractResponsesCompletedParts(resp, officialOpenAI, true, cache)
+	parts, finish, err := extractResponsesCompletedParts(resp, officialOpenAI, true, extras...)
 	if err != nil {
 		return nil, usage, err
 	}
@@ -668,15 +794,15 @@ func ResponsesUnaryToGemini(resp *ResponsesObject, modelLabel string, officialOp
 	}, usage, nil
 }
 
-func StreamResponsesToGemini(src io.Reader, modelLabel string, officialOpenAI bool, emitChunk func(*GeminiResponse) error, caches ...*ReplayCache) (UsageSnapshot, error) {
-	cache := DefaultReplayCache
-	if len(caches) > 0 && caches[0] != nil {
-		cache = caches[0]
-	}
+// StreamResponsesToGemini reads a Responses SSE stream. Optional trailing
+// arguments mirror ResponsesUnaryToGemini.
+func StreamResponsesToGemini(src io.Reader, modelLabel string, officialOpenAI bool, emitChunk func(*GeminiResponse) error, extras ...any) (UsageSnapshot, error) {
 	var usage UsageSnapshot
 	var completed *ResponsesObject
 	var finishReason = "STOP"
 	sawTextDelta := false
+	sawValidEvent := false
+	var lastMalformed string
 
 	scanner := bufio.NewScanner(src)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -696,7 +822,21 @@ func StreamResponsesToGemini(src io.Reader, modelLabel string, officialOpenAI bo
 
 		var ev ResponsesStreamEvent
 		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+			// Skip a malformed line, but remember it: if the entire stream
+			// carries no valid event we must fail instead of emitting STOP.
+			lastMalformed = payload
 			continue
+		}
+
+		// Only events we actually handle count as valid; unknown types
+		// (e.g. response.in_progress) alone must not mask an empty stream.
+		switch ev.Type {
+		case "response.created",
+			"response.output_text.delta", "response.refusal.delta",
+			"response.reasoning_summary_text.delta", "response.reasoning_text.delta",
+			"response.completed", "response.incomplete",
+			"response.failed", "error":
+			sawValidEvent = true
 		}
 
 		switch ev.Type {
@@ -735,7 +875,7 @@ func StreamResponsesToGemini(src io.Reader, modelLabel string, officialOpenAI bo
 			if ev.Response != nil {
 				completed = ev.Response
 				usage = extractResponsesUsage(ev.Response)
-				toolParts, fr, err := extractResponsesCompletedParts(ev.Response, officialOpenAI, !sawTextDelta, cache)
+				toolParts, fr, err := extractResponsesCompletedParts(ev.Response, officialOpenAI, !sawTextDelta, extras...)
 				if err != nil {
 					return usage, err
 				}
@@ -767,6 +907,17 @@ func StreamResponsesToGemini(src io.Reader, modelLabel string, officialOpenAI bo
 	if err := scanner.Err(); err != nil {
 		return usage, err
 	}
+	if !sawValidEvent {
+		// The stream ended without a single valid event (empty body, only
+		// comments/keepalives, [DONE] alone, or only malformed JSON).
+		// Emitting a STOP here would report an empty truncated answer as a
+		// successful completion; fail so the proxy can record the failure
+		// and fall back, mirroring StreamOpenAIToGemini.
+		if lastMalformed != "" {
+			return usage, fmt.Errorf("upstream responses stream contained no valid events (last malformed payload: %s)", truncate(lastMalformed, 200))
+		}
+		return usage, fmt.Errorf("upstream responses stream ended without any valid events")
+	}
 	if completed == nil && usage.ResponseID == "" && usage.OutputTokens == 0 {
 		// Emit clean stop even if upstream closed right after [DONE]
 		finishReason = "STOP"
@@ -787,8 +938,7 @@ func StreamResponsesToGemini(src io.Reader, modelLabel string, officialOpenAI bo
 	return usage, nil
 }
 
-// CollectResponsesSSE drains a Codex-backend SSE stream (which is mandatory
-// even for logically-unary requests) into a single ResponsesObject. It prefers
+// CollectResponsesSSE drains the subscription stream for unary callers. It prefers
 // the response.completed/incomplete payload; when the stream only produced
 // text deltas it synthesizes a completed message from them.
 func CollectResponsesSSE(src io.Reader) (*ResponsesObject, error) {
@@ -879,15 +1029,17 @@ func extractResponsesUsage(resp *ResponsesObject) UsageSnapshot {
 		return u
 	}
 	u.ResponseID = resp.ID
+	u.ActualTier = strings.TrimSpace(resp.ServiceTier)
 	u.StopReason = resp.Status
 	if resp.Usage != nil {
-		u.InputTokens = resp.Usage.InputTokens
+		u.InputTokens = max(0, resp.Usage.InputTokens)
 		u.OutputTokens = resp.Usage.OutputTokens
-		if resp.Usage.InputTokensDetails != nil {
-			u.CacheReadTokens = resp.Usage.InputTokensDetails.CachedTokens
-			if u.InputTokens >= u.CacheReadTokens {
-				u.InputTokens -= u.CacheReadTokens
-			}
+		if details := resp.Usage.InputTokensDetails; details != nil {
+			// Reads and writes are disjoint. Bound each by the remaining input.
+			u.CacheReadTokens = min(max(0, details.CachedTokens), u.InputTokens)
+			u.InputTokens -= u.CacheReadTokens
+			u.CacheCreationToken = min(max(0, details.CacheWriteTokens), u.InputTokens)
+			u.InputTokens -= u.CacheCreationToken
 		}
 		if resp.Usage.OutputTokensDetails != nil {
 			u.ThoughtTokens = resp.Usage.OutputTokensDetails.ReasoningTokens
@@ -909,11 +1061,17 @@ func canReplayResponsesPrefix(prefix []json.RawMessage) bool {
 	return true
 }
 
-func extractResponsesCompletedParts(resp *ResponsesObject, officialOpenAI bool, includeText bool, caches ...*ReplayCache) ([]GeminiPart, string, error) {
+// extractResponsesCompletedParts is the single funnel for all completed
+// Responses output (unary, streaming, and collected Codex streams). Optional
+// trailing arguments: a *ReplayCache and/or a *ToolResponseContext; tool
+// arguments are normalized BEFORE the replay cache stores them so replayed
+// history always matches the arguments delivered to the client.
+func extractResponsesCompletedParts(resp *ResponsesObject, officialOpenAI bool, includeText bool, extras ...any) ([]GeminiPart, string, error) {
 	cache := DefaultReplayCache
-	if len(caches) > 0 && caches[0] != nil {
-		cache = caches[0]
+	if c := replayCacheFromExtras(extras); c != nil {
+		cache = c
 	}
+	toolCtx := firstToolResponseContext(toolContextsFromExtras(extras))
 	if resp == nil {
 		return nil, "STOP", nil
 	}
@@ -973,16 +1131,30 @@ func extractResponsesCompletedParts(resp *ResponsesObject, officialOpenAI bool, 
 			}
 			prefix = append(prefix, raw)
 		case "function_call":
-			args := decodeToolArgs(item.Arguments)
+			args := NormalizeOutgoingToolCall(item.Name, decodeToolArgs(item.Arguments), toolCtx)
+			callID := strings.TrimSpace(item.CallID)
+			if callID == "" {
+				callID = deterministicToolID(0, len(parts), len(parts), item.Name)
+			}
 			if officialOpenAI && len(prefix) > 0 && canReplayResponsesPrefix(prefix) {
-				cache.storeResponses(item.CallID, item.Name, args, raw, prefix)
+				callRaw := raw
+				if strings.TrimSpace(item.CallID) == "" {
+					var callMap map[string]any
+					if json.Unmarshal(raw, &callMap) == nil {
+						callMap["call_id"] = callID
+						if updated, err := json.Marshal(callMap); err == nil {
+							callRaw = updated
+						}
+					}
+				}
+				cache.storeResponses(callID, item.Name, args, callRaw, prefix)
 			}
 			sig := PlaceholderThoughtSignature
 			prefix = nil
 			parts = append(parts, GeminiPart{
 				ThoughtSignature: sig,
 				FunctionCall: &GeminiFunctionCall{
-					ID:   item.CallID,
+					ID:   callID,
 					Name: item.Name,
 					Args: args,
 				},

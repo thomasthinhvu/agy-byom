@@ -21,12 +21,14 @@ type Config struct {
 	Routing       RoutingConfig     `json:"routing"`
 	Guardrails    GuardrailConfig   `json:"guardrails"`
 	Antigravity   AntigravityConfig `json:"antigravity"`
+	Update        UpdateConfig      `json:"update"`
 	UpdatedAt     time.Time         `json:"updatedAt,omitempty"`
 }
 
 type ServerConfig struct {
 	Host              string `json:"host"`
 	Port              int    `json:"port"`
+	ProxyURL          string `json:"proxyUrl,omitempty"`         // Optional outbound proxy URL (http, https, socks5, socks5h)
 	AllowInsecureLAN  bool   `json:"allowInsecureLan,omitempty"` // Explicit opt-in for http:// LAN upstreams
 	ReadTimeoutSec    int    `json:"readTimeoutSec"`
 	WriteTimeoutSec   int    `json:"writeTimeoutSec"`
@@ -44,6 +46,15 @@ type KeyEntry struct {
 	Priority int          `json:"priority,omitempty"` // Lower runs first in fill-first strategy
 }
 
+// MarshalJSON redacts any password in ProxyURL so API responses never expose
+// proxy credentials while preserving the readable proxy endpoint.
+func (s ServerConfig) MarshalJSON() ([]byte, error) {
+	type serverAlias ServerConfig
+	out := serverAlias(s)
+	out.ProxyURL = MaskProxyURL(s.ProxyURL)
+	return json.Marshal(out)
+}
+
 type ProviderConfig struct {
 	ID              string            `json:"id"`
 	Name            string            `json:"name"`
@@ -55,6 +66,7 @@ type ProviderConfig struct {
 	Keys            []KeyEntry        `json:"keys,omitempty"`      // Optional multi-key pool for failover/rotation
 	KeyStrategy     string            `json:"keyStrategy,omitempty"` // "fill-first" (default), "round-robin", "least-errors"
 	DailyRequestCap int               `json:"dailyRequestCap,omitempty"`
+	FastMode        bool              `json:"fastMode,omitempty"`
 	AccountID       string            `json:"accountId,omitempty"` // Linked OAuth account ID (for chatgpt-oauth)
 	CustomHeaders   map[string]string `json:"customHeaders,omitempty"`
 	Source          string            `json:"source,omitempty"` // "manual", "local", or "chatgpt"
@@ -131,6 +143,8 @@ func NormalizeAPIType(api string) string {
 		return "openai-compatible"
 	case "openai-responses", "responses":
 		return "openai-responses"
+	case "kiro", "kiro-subscription", "codewhisperer":
+		return "kiro"
 	default:
 		return strings.TrimSpace(api)
 	}
@@ -143,21 +157,33 @@ type ThinkingConfig struct {
 	BudgetTokens int      `json:"budgetTokens,omitempty"`
 }
 
+type ModelPricingConfig struct {
+	InputPerM       float64 `json:"inputPerM"`
+	OutputPerM      float64 `json:"outputPerM"`
+	CacheReadPerM   float64 `json:"cacheReadPerM"`
+	CacheCreatePerM float64 `json:"cacheCreatePerM,omitempty"`
+}
+
 type ModelConfig struct {
-	ID            string         `json:"id"`    // Upstream model ID, e.g., "MiniMax-M3.1-Flash"
-	Alias         string         `json:"alias"` // Short alias exposed to Antigravity, e.g., "minimax-m3.1-flash"
-	Name          string         `json:"name"`  // Human-readable name
-	Enabled       bool           `json:"enabled"`
-	Inputs        []string       `json:"inputs"` // ["text"], ["text","image","video"]
-	Reasoning     bool           `json:"reasoning"`
-	Thinking      ThinkingConfig `json:"thinking"`
-	ContextWindow int            `json:"contextWindow"`
-	MaxTokens     int            `json:"maxTokens"`
-	DefaultMaxOut int            `json:"defaultMaxOut"` // Safe default max_tokens when client omits it
-	SupportsTools bool           `json:"supportsTools"`
-	Roles         []string       `json:"roles,omitempty"`    // Optional: ["orchestrator","executor"]; empty allows both
-	Priority      int            `json:"priority,omitempty"` // Lower = preferred for tie-break
-	Tags          []string       `json:"tags,omitempty"`     // e.g., ["unlimited", "fast"]
+	ID                string              `json:"id"`    // Upstream model ID, e.g., "MiniMax-M3.1-Flash"
+	Alias             string              `json:"alias"` // Short alias exposed to Antigravity, e.g., "minimax-m3.1-flash"
+	Name              string              `json:"name"`  // Human-readable name
+	Enabled           bool                `json:"enabled"`
+	Hidden            bool                `json:"hidden,omitempty"` // Keep routable (fallbackOrder/tierMap/subagentRoutes) but omit from the Antigravity catalog and settings.json
+	Inputs            []string            `json:"inputs"`           // ["text"], ["text","image","video"]
+	Reasoning         bool                `json:"reasoning"`
+	Thinking          ThinkingConfig      `json:"thinking"`
+	ContextWindow     int                 `json:"contextWindow"`
+	MaxTokens         int                 `json:"maxTokens"`
+	DefaultMaxOut     int                 `json:"defaultMaxOut"` // Safe default max_tokens when client omits it
+	SupportsTools     bool                `json:"supportsTools"`
+	Roles             []string            `json:"roles,omitempty"`    // Optional: ["orchestrator","executor"]; empty allows both
+	Priority          int                 `json:"priority,omitempty"` // Lower = preferred for tie-break
+	Tags              []string            `json:"tags,omitempty"`     // e.g., ["unlimited", "fast"]
+	PreserveReasoning bool                `json:"preserveReasoning,omitempty"`
+	CompactionEffort  string              `json:"compactionEffort,omitempty"`
+	SystemPrompt      string              `json:"systemPrompt,omitempty"`
+	Pricing           *ModelPricingConfig `json:"pricing,omitempty"`
 }
 
 // AllowsRole reports whether the model is permitted in the given Orchestrator
@@ -183,17 +209,26 @@ func (m ModelConfig) SupportsMedia(kind string) bool {
 	return false
 }
 
+type SubagentRouteConfig struct {
+	Model  string `json:"model,omitempty"`
+	Effort string `json:"effort,omitempty"`
+}
+
 type RoutingConfig struct {
-	DefaultModel        string            `json:"defaultModel"`        // "provider/model" or alias
-	TierMap             map[string]string `json:"tierMap"`             // flash, flash_lite, pro -> "provider/model"
-	BackgroundGuard     bool              `json:"backgroundGuard"`     // Detect title/compact/btw -> route to fast model + low effort
-	BackgroundModel     string            `json:"backgroundModel"`     // e.g., "minimax/MiniMax-M3.1-Flash"
-	BackgroundEffort    string            `json:"backgroundEffort"`    // e.g., "minimal"
-	MultimodalAutoRoute bool              `json:"multimodalAutoRoute"` // Auto-route image/video requests to multimodal model
-	MultimodalModel     string            `json:"multimodalModel"`     // e.g., "qwen/qwen4-max"
-	FallbackEnabled     bool              `json:"fallbackEnabled"`
-	FallbackOrder       []string          `json:"fallbackOrder"`      // Ordered list of "provider/model"
-	PromptCacheControl  bool              `json:"promptCacheControl"` // Inject Anthropic ephemeral cache_control breakpoints
+	DefaultModel           string                         `json:"defaultModel"` // "provider/model" or alias
+	TierMap                map[string]string              `json:"tierMap"`      // flash, flash_lite, pro -> "provider/model"
+	SubagentRoutes         map[string]SubagentRouteConfig `json:"subagentRoutes,omitempty"`
+	SubagentRoutingEnabled *bool                          `json:"subagentRoutingEnabled,omitempty"`
+	BackgroundGuard        bool                           `json:"backgroundGuard"`  // Detect title/compact/btw -> route to fast model + low effort
+	BackgroundModel        string                         `json:"backgroundModel"`  // e.g., "minimax/MiniMax-M3.1-Flash"
+	BackgroundEffort       string                         `json:"backgroundEffort"` // e.g., "minimal"
+	CompactionEffort       string                         `json:"compactionEffort,omitempty"`
+	MultimodalAutoRoute    bool                           `json:"multimodalAutoRoute"` // Auto-route image/video requests to multimodal model
+	MultimodalModel        string                         `json:"multimodalModel"`     // e.g., "qwen/qwen4-max"
+	FallbackEnabled        bool                           `json:"fallbackEnabled"`
+	FallbackOrder          []string                       `json:"fallbackOrder"`                // Ordered list of "provider/model"
+	FallbackOnStatuses     []string                       `json:"fallbackOnStatuses,omitempty"` // Extra upstream statuses that continue to the next fallback: "400".."599", "4xx", "5xx", "any". Empty keeps transport errors, 5xx, 429, 408 and context-budget overflow
+	PromptCacheControl     bool                           `json:"promptCacheControl"`           // Inject Anthropic ephemeral cache_control breakpoints
 }
 
 type GuardrailConfig struct {
@@ -205,23 +240,34 @@ type GuardrailConfig struct {
 }
 
 type AntigravityConfig struct {
-	SettingsPath      string   `json:"settingsPath"`              // Default: ~/.gemini/antigravity-cli/settings.json
-	IDESettingsPath   string   `json:"ideSettingsPath,omitempty"` // Antigravity IDE user settings.json (auto-detected when empty)
-	ExposeTierAliases bool     `json:"exposeTierAliases"`         // Also register byom-fast / byom-pro smart aliases
-	ModelPrefix       string   `json:"modelPrefix"`               // Prefix in Antigravity model picker, e.g., "byom/"
+	SettingsPath    string `json:"settingsPath"`              // Default: ~/.gemini/antigravity-cli/settings.json
+	IDESettingsPath string `json:"ideSettingsPath,omitempty"` // Antigravity IDE user settings.json (auto-detected when empty)
+	// HubSettingsPath is the settings.json read by the `agy --hub` process the
+	// Antigravity IDE 2.9+ extension spawns (app_data_dir=antigravity).
+	// Default: ~/.gemini/antigravity/settings.json.
+	HubSettingsPath   string `json:"hubSettingsPath,omitempty"`
+	ExposeTierAliases bool   `json:"exposeTierAliases"` // Also register byom-fast / byom-pro smart aliases
+	ModelPrefix       string `json:"modelPrefix"`       // Prefix in Antigravity model picker, e.g., "byom/"
 	// UnlockOrchestrator injects Antigravity's tier-gated "Orchestrator" mode
 	// selector (gemini-pro-orchestrator) into the model catalog so accounts
 	// whose catalog lacks it (e.g., free tiers) can use Orchestrator/Executor
 	// with BYOM models. Opt-in; off by default. When on, BYOM models also lead
 	// the orchestrator/executor role lists so they become the silent defaults.
 	UnlockOrchestrator bool `json:"unlockOrchestrator"`
+	// VSCodeExtension extends the desktop env hook to Visual Studio Code
+	// (stable + Insiders) so the google.google-antigravity extension's
+	// `agy --hub` reaches the gateway. Opt-in: VS Code exposes the variables to
+	// its whole Extension Host, not only the Antigravity extension.
+	VSCodeExtension bool `json:"vscodeExtension,omitempty"`
+	// ExtraOrchestrators appends native model IDs (e.g. "gemini-4-hydrogen")
+	// to Antigravity's orchestrator-model-roles orchestrators allowlist.
+	ExtraOrchestrators []string `json:"extraOrchestrators,omitempty"`
 	// CloudCodeProxy controls whether Antigravity's Cloud Code endpoint
-	// (jetski.cloudCodeUrl / CLOUD_CODE_URL / AICODE_ENDPOINT_URL) and
-	// codeiumDev.disableOneLS are routed via the local gateway. Set to false
-	// for strict Google compliance (Cloud Code traffic goes straight to Google).
-	// Nil defaults to true.
-	CloudCodeProxy *bool    `json:"cloudCodeProxy,omitempty"`
-	SyncedModels   []string `json:"syncedModels,omitempty"`
+	// (jetski.cloudCodeUrl / CLOUD_CODE_URL / AICODE_ENDPOINT_URL) is routed
+	// via the local gateway. Set to false for strict Google compliance.
+	CloudCodeProxy    *bool    `json:"cloudCodeProxy,omitempty"`
+	SyncedModels      []string `json:"syncedModels,omitempty"`
+	EnableContextTrim bool     `json:"enableContextTrim,omitempty"`
 }
 
 // ShouldProxyCloudCode reports whether Cloud Code endpoint routing is enabled.
@@ -231,6 +277,111 @@ func (a AntigravityConfig) ShouldProxyCloudCode() bool {
 		return true
 	}
 	return *a.CloudCodeProxy
+}
+
+// ComplianceReport summarizes alignment with Google Antigravity and third-party ToS.
+type ComplianceReport struct {
+	Level                     string   `json:"level"` // "strict" | "standard" | "caution"
+	StrictGoogleMode          bool     `json:"strictGoogleMode"`
+	CloudCodeProxyEnabled     bool     `json:"cloudCodeProxyEnabled"`
+	UnlockOrchestratorEnabled bool     `json:"unlockOrchestratorEnabled"`
+	ChatGPTOAuthActive        bool     `json:"chatgptOAuthActive"`
+	ChatGPTMultiAccount       bool     `json:"chatgptMultiAccount"`
+	LoopbackOnly              bool     `json:"loopbackOnly"`
+	HTTPSUpstreamsOnly        bool     `json:"httpsUpstreamsOnly"`
+	Warnings                  []string `json:"warnings,omitempty"`
+}
+
+// EvaluateCompliance audits current configuration and connected OAuth account count.
+func EvaluateCompliance(cfg Config, enabledChatGPTAccounts int) ComplianceReport {
+	cloudCodeProxy := cfg.Antigravity.ShouldProxyCloudCode()
+	unlockOrch := cfg.Antigravity.UnlockOrchestrator
+	strictGoogle := !cloudCodeProxy && !unlockOrch
+
+	chatGPTProviderEnabled := false
+	httpsOnly := true
+	for _, p := range cfg.Providers {
+		if !p.Enabled {
+			continue
+		}
+		if p.AuthType == "chatgpt-oauth" {
+			chatGPTProviderEnabled = true
+		}
+		lowerURL := strings.ToLower(strings.TrimSpace(p.BaseURL))
+		if strings.HasPrefix(lowerURL, "http://") &&
+			!strings.HasPrefix(lowerURL, "http://127.0.0.1") &&
+			!strings.HasPrefix(lowerURL, "http://localhost") &&
+			!strings.HasPrefix(lowerURL, "http://[::1]") {
+			httpsOnly = false
+		}
+	}
+
+	chatGPTActive := chatGPTProviderEnabled || enabledChatGPTAccounts > 0
+	chatGPTMulti := enabledChatGPTAccounts > 1
+	loopbackOnly := ValidateListenHost(cfg.Server.Host) == nil
+
+	var warnings []string
+	if cloudCodeProxy {
+		warnings = append(warnings, "Cloud Code proxy (jetski.cloudCodeUrl / CLOUD_CODE_URL) is enabled; enable Strict Google Compliance in More -> Advanced to route all Google traffic directly.")
+	}
+	if unlockOrch {
+		warnings = append(warnings, "unlockOrchestrator modifies tier-gated catalog flags from Cloud Code responses.")
+	}
+	if chatGPTMulti {
+		warnings = append(warnings, "Multiple ChatGPT OAuth accounts enabled for rotation; OpenAI Terms of Service may restrict rotating consumer OAuth subscriptions—prefer official API keys.")
+	} else if chatGPTActive {
+		warnings = append(warnings, "ChatGPT consumer OAuth is active; official API keys (Google AI Studio, Meta Muse, Groq, OpenRouter, Anthropic) carry lower account restriction risk.")
+	}
+	if !httpsOnly {
+		warnings = append(warnings, "One or more non-loopback providers use unencrypted http:// (allowInsecureLan).")
+	}
+
+	level := "standard"
+	if chatGPTMulti || unlockOrch || !loopbackOnly || !httpsOnly {
+		level = "caution"
+	} else if strictGoogle && !chatGPTActive {
+		level = "strict"
+	}
+
+	return ComplianceReport{
+		Level:                     level,
+		StrictGoogleMode:          strictGoogle,
+		CloudCodeProxyEnabled:     cloudCodeProxy,
+		UnlockOrchestratorEnabled: unlockOrch,
+		ChatGPTOAuthActive:        chatGPTActive,
+		ChatGPTMultiAccount:       chatGPTMulti,
+		LoopbackOnly:              loopbackOnly,
+		HTTPSUpstreamsOnly:        httpsOnly,
+		Warnings:                  warnings,
+	}
+}
+
+const (
+	DefaultUpdateMode               = "notify"
+	DefaultUpdateCheckIntervalHours = 6
+	MinUpdateCheckIntervalHours     = 1
+	MaxUpdateCheckIntervalHours     = 168
+)
+
+type UpdateConfig struct {
+	Mode               string `json:"mode"`
+	CheckIntervalHours int    `json:"checkIntervalHours"`
+}
+
+// IsSubagentEffortSupported reports whether a normalized subagent effort can be applied.
+func IsSubagentEffortSupported(effort string) bool {
+	switch effort {
+	case "", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra":
+		return true
+	default:
+		return false
+	}
+}
+
+func boolPtr(value bool) *bool { return &value }
+
+func (r RoutingConfig) SubagentRoutingActive() bool {
+	return r.SubagentRoutingEnabled == nil || *r.SubagentRoutingEnabled
 }
 
 func DefaultConfig() Config {
@@ -248,11 +399,13 @@ func DefaultConfig() Config {
 		},
 		Providers: []ProviderConfig{},
 		Routing: RoutingConfig{
+			SubagentRoutingEnabled: boolPtr(true),
 			TierMap: map[string]string{
 				"flash":      "",
 				"flash_lite": "",
 				"pro":        "",
 			},
+			SubagentRoutes:      map[string]SubagentRouteConfig{},
 			BackgroundGuard:     true,
 			BackgroundEffort:    "minimal",
 			MultimodalAutoRoute: true,
@@ -270,6 +423,10 @@ func DefaultConfig() Config {
 		Antigravity: AntigravityConfig{
 			ExposeTierAliases: false,
 			ModelPrefix:       "",
+		},
+		Update: UpdateConfig{
+			Mode:               DefaultUpdateMode,
+			CheckIntervalHours: DefaultUpdateCheckIntervalHours,
 		},
 	}
 }
@@ -355,84 +512,5 @@ func AutoConfigureSmartRouting(cfg *Config) {
 	}
 	if len(cfg.Routing.FallbackOrder) == 0 {
 		cfg.Routing.FallbackOrder = allRefs
-	}
-}
-
-// ComplianceReport summarizes how closely the current gateway configuration
-// aligns with Google Antigravity and third-party provider Terms of Service.
-type ComplianceReport struct {
-	Level                     string   `json:"level"` // "strict" | "standard" | "caution"
-	StrictGoogleMode          bool     `json:"strictGoogleMode"`
-	CloudCodeProxyEnabled     bool     `json:"cloudCodeProxyEnabled"`
-	UnlockOrchestratorEnabled bool     `json:"unlockOrchestratorEnabled"`
-	ChatGPTOAuthActive        bool     `json:"chatgptOAuthActive"`
-	ChatGPTMultiAccount       bool     `json:"chatgptMultiAccount"`
-	LoopbackOnly              bool     `json:"loopbackOnly"`
-	HTTPSUpstreamsOnly        bool     `json:"httpsUpstreamsOnly"`
-	Warnings                  []string `json:"warnings,omitempty"`
-}
-
-// EvaluateCompliance audits current configuration and connected OAuth account
-// count for potential Google Antigravity or third-party ToS risks.
-func EvaluateCompliance(cfg Config, enabledChatGPTAccounts int) ComplianceReport {
-	cloudCodeProxy := cfg.Antigravity.ShouldProxyCloudCode()
-	unlockOrch := cfg.Antigravity.UnlockOrchestrator
-	strictGoogle := !cloudCodeProxy && !unlockOrch
-
-	chatGPTProviderEnabled := false
-	httpsOnly := true
-	for _, p := range cfg.Providers {
-		if !p.Enabled {
-			continue
-		}
-		if p.AuthType == "chatgpt-oauth" {
-			chatGPTProviderEnabled = true
-		}
-		lowerURL := strings.ToLower(strings.TrimSpace(p.BaseURL))
-		if strings.HasPrefix(lowerURL, "http://") &&
-			!strings.HasPrefix(lowerURL, "http://127.0.0.1") &&
-			!strings.HasPrefix(lowerURL, "http://localhost") &&
-			!strings.HasPrefix(lowerURL, "http://[::1]") {
-			httpsOnly = false
-		}
-	}
-
-	chatGPTActive := chatGPTProviderEnabled || enabledChatGPTAccounts > 0
-	chatGPTMulti := enabledChatGPTAccounts > 1
-	loopbackOnly := ValidateListenHost(cfg.Server.Host) == nil
-
-	var warnings []string
-	if cloudCodeProxy {
-		warnings = append(warnings, "Cloud Code proxy (jetski.cloudCodeUrl / CLOUD_CODE_URL) is enabled; enable Strict Google Compliance in More -> Advanced to route all Google traffic directly.")
-	}
-	if unlockOrch {
-		warnings = append(warnings, "unlockOrchestrator modifies tier-gated catalog flags from Cloud Code responses.")
-	}
-	if chatGPTMulti {
-		warnings = append(warnings, "Multiple ChatGPT OAuth accounts enabled for rotation; OpenAI Terms of Service may restrict rotating consumer OAuth subscriptions—prefer official API keys.")
-	} else if chatGPTActive {
-		warnings = append(warnings, "ChatGPT consumer OAuth is active; official API keys (Meta Muse, OpenAI Platform, Anthropic) carry lower account restriction risk.")
-	}
-	if !httpsOnly {
-		warnings = append(warnings, "One or more non-loopback providers use unencrypted http:// (allowInsecureLan).")
-	}
-
-	level := "standard"
-	if chatGPTMulti || unlockOrch || !loopbackOnly || !httpsOnly {
-		level = "caution"
-	} else if strictGoogle && !chatGPTActive {
-		level = "strict"
-	}
-
-	return ComplianceReport{
-		Level:                     level,
-		StrictGoogleMode:          strictGoogle,
-		CloudCodeProxyEnabled:     cloudCodeProxy,
-		UnlockOrchestratorEnabled: unlockOrch,
-		ChatGPTOAuthActive:        chatGPTActive,
-		ChatGPTMultiAccount:       chatGPTMulti,
-		LoopbackOnly:              loopbackOnly,
-		HTTPSUpstreamsOnly:        httpsOnly,
-		Warnings:                  warnings,
 	}
 }

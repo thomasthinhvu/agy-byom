@@ -5,27 +5,24 @@ $RepoDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BinDir = Join-Path $env:LOCALAPPDATA "agy-byom\bin"
 $BinPath = Join-Path $BinDir "agy-byom.exe"
 
-New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
-$Prebuilt = @(
-    (Join-Path $RepoDir "agy-byom.exe"),
-    (Join-Path $RepoDir "dist\agy-byom-windows-amd64.exe")
-) | Where-Object { Test-Path $_ } | Select-Object -First 1
-
-if (Get-Command go -ErrorAction SilentlyContinue) {
-    Write-Host "==> Building agy-byom.exe..."
-    Push-Location $RepoDir
-    try {
-        & go build -trimpath -ldflags="-s -w" -o $BinPath .\cmd\agy-byom
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-    } finally {
-        Pop-Location
-    }
-} elseif ($Prebuilt) {
-    Write-Host "==> Using prebuilt binary: $Prebuilt"
-    Copy-Item -Force $Prebuilt $BinPath
-} else {
-    Write-Error "Go 1.26+ is required to build agy-byom from source (or place a prebuilt agy-byom.exe in $RepoDir)."
+if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
+    Write-Error "Go 1.26+ is required to build agy-byom from source."
     exit 1
+}
+
+Write-Host "==> Syncing embedded plugin & building agy-byom.exe..."
+New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+Push-Location $RepoDir
+try {
+    if (Test-Path "internal\plugin\dist") {
+        Remove-Item -Recurse -Force "internal\plugin\dist"
+    }
+    New-Item -ItemType Directory -Force -Path "internal\plugin\dist" | Out-Null
+    Copy-Item -Recurse -Force "plugin\*" "internal\plugin\dist\"
+    & go build -trimpath -ldflags="-s -w" -o $BinPath .\cmd\agy-byom
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} finally {
+    Pop-Location
 }
 Write-Host "Installed binary: $BinPath"
 

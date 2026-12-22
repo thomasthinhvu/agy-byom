@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -42,7 +43,7 @@ func TestGeminiToResponsesCodexBackend(t *testing.T) {
 						"query": map[string]any{"type": "string", "pattern": `^[\p{L}\P{C}]+$`},
 						"plain": map[string]any{"type": "string", "pattern": "^[a-z]+$"},
 						"nested": map[string]any{
-							"type": "array",
+							"type":  "array",
 							"items": map[string]any{"type": "string", "pattern": `\p{Greek}+`},
 						},
 					},
@@ -119,6 +120,89 @@ func TestGeminiToResponsesCodexBackend(t *testing.T) {
 	if _, has := nested["pattern"]; has {
 		t.Fatalf("nested unicode pattern must be stripped: %+v", nested)
 	}
+}
+
+func TestGeminiToResponsesCodexInstructionPlacement(t *testing.T) {
+	const (
+		astra               = "gpt-6.2-astra"
+		sol                 = "gpt-6.2-sol"
+		first               = "  Answer in blue."
+		last                = "Keep the original spacing.\n"
+		joined              = first + "\n\n" + last
+		user                = "Answer in red instead."
+		defaultInstructions = "You are a helpful coding assistant."
+	)
+	multipart := &GeminiContent{Parts: []GeminiPart{{Text: first}, {Text: " \t"}, {Text: last}}}
+	blank := &GeminiContent{Parts: []GeminiPart{{Text: " \t"}}}
+	conversation := []GeminiContent{{Role: "user", Parts: []GeminiPart{{Text: user}}}}
+	typed := func(role, text string) ResponsesInputMessage {
+		return ResponsesInputMessage{Type: "message", Role: role, Content: []ResponsesInputPart{{Type: "input_text", Text: text}}}
+	}
+	userOnly := []any{typed("user", user)}
+	prefixed := []any{typed("developer", joined), typed("user", user)}
+	for _, tc := range []struct {
+		name, model             string
+		codex, cache, skipCache bool
+		system                  *GeminiContent
+		contents                []GeminiContent
+		instructions            string
+		input                   []any
+	}{
+		{"astra", astra, true, true, false, multipart, conversation, defaultInstructions, prefixed},
+		{"sol", sol, true, true, false, multipart, conversation, defaultInstructions, prefixed},
+		{"6.3", "gpt-6.3-astra", true, true, false, multipart, conversation, defaultInstructions, prefixed},
+		{"numeric minor", "gpt-6.10-next", true, true, false, multipart, conversation, defaultInstructions, prefixed},
+		{"future major", "gpt-7", true, true, false, multipart, conversation, defaultInstructions, prefixed},
+		{"future snapshot", "gpt-10.1-new-2027-01-01", true, true, false, multipart, conversation, defaultInstructions, prefixed},
+		{"bad version", "gpt-6.3x-astra", true, true, false, multipart, conversation, joined, userOnly},
+		{"lookalike", "vendor/gpt-7", true, true, false, multipart, conversation, joined, userOnly},
+		{"future cache disabled", "gpt-7", true, false, false, multipart, conversation, joined, userOnly},
+		{"future compaction", "gpt-7", true, true, true, multipart, conversation, joined, userOnly},
+		{"other model", "gpt-6.1-terra", true, true, false, multipart, conversation, joined, userOnly},
+		{"similar model name", astra + "-preview", true, true, false, multipart, conversation, joined, userOnly},
+		{"cache disabled", astra, true, false, false, multipart, conversation, joined, userOnly},
+		{"cache skipped", sol, true, true, true, multipart, conversation, joined, userOnly},
+		{"regular Responses", sol, false, true, false, multipart, conversation, joined, []any{ResponsesInputMessage{Role: "user", Content: user}}},
+		{"unchanged default", astra, true, true, false, &GeminiContent{Parts: []GeminiPart{{Text: defaultInstructions}}}, conversation, defaultInstructions, userOnly},
+		{"blank system", astra, true, true, false, blank, conversation, defaultInstructions, userOnly},
+		{"system only", sol, true, true, false, multipart, nil, defaultInstructions, []any{typed("developer", joined), typed("user", "Hello")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := codexTestOptions()
+			opts.Model.ID = tc.model
+			opts.CodexBackend, opts.PromptCache, opts.SkipCache = tc.codex, tc.cache, tc.skipCache
+			out, err := GeminiToResponses(&GeminiRequest{SystemInstruction: tc.system, Contents: tc.contents}, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out.Instructions != tc.instructions {
+				t.Errorf("instructions = %q, want %q", out.Instructions, tc.instructions)
+			}
+			if !reflect.DeepEqual(out.Input, tc.input) {
+				t.Errorf("input = %#v, want %#v", out.Input, tc.input)
+			}
+		})
+	}
+
+	t.Run("composes model system prompt into developer prefix", func(t *testing.T) {
+		opts := codexTestOptions()
+		opts.Model.ID = astra
+		opts.Model.SystemPrompt = "  Model-specific Codex rule.  "
+		out, err := GeminiToResponses(&GeminiRequest{
+			SystemInstruction: &GeminiContent{Parts: []GeminiPart{{Text: "IDE system rule."}}},
+			Contents:          conversation,
+		}, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out.Instructions != defaultInstructions {
+			t.Errorf("instructions = %q, want %q", out.Instructions, defaultInstructions)
+		}
+		want := []any{typed("developer", "IDE system rule.\n\nModel-specific Codex rule."), typed("user", user)}
+		if !reflect.DeepEqual(out.Input, want) {
+			t.Errorf("input = %#v, want %#v", out.Input, want)
+		}
+	})
 }
 
 func TestGeminiToResponsesCodexDefaults(t *testing.T) {

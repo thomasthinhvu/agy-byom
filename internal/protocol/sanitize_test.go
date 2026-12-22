@@ -8,6 +8,30 @@ import (
 	"agy-byom/internal/config"
 )
 
+func TestSanitizeOrphanNestedToolResultDoesNotSerializeImage(t *testing.T) {
+	const imageData = "ZmFrZS1pbWFnZQ=="
+	structured := []AnthropicContentBlock{
+		{Type: "text", Text: "safe nested text"},
+		{Type: "image", Source: &AnthropicMediaSource{Type: "base64", MediaType: "image/png", Data: imageData}},
+	}
+	raw, err := json.Marshal(structured)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var generic []any
+	if err := json.Unmarshal(raw, &generic); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]any{"typed": structured, "generic": generic} {
+		t.Run(name, func(t *testing.T) {
+			out := toolResultAsText(AnthropicContentBlock{Type: "tool_result", Content: content})
+			if out.Type != "text" || !strings.Contains(out.Text, "safe nested text") || !strings.Contains(out.Text, "[Attached image omitted]") || strings.Contains(out.Text, imageData) {
+				t.Fatalf("unsafe degraded tool result: %+v", out)
+			}
+		})
+	}
+}
+
 // Reproduces the context-summarization failure: a functionResponse whose
 // functionCall was summarized away must not reach the upstream as tool_result.
 func TestSanitizeOrphanToolResultAndToolUse(t *testing.T) {
@@ -174,5 +198,38 @@ func TestParametersJsonSchemaAndModelRoleFunctionResponse(t *testing.T) {
 	}
 	if out.Messages[2].Content[0].Type != "tool_result" || out.Messages[2].Content[0].ToolUseID != "call_1" {
 		t.Fatalf("expected paired tool_result in user role, got %+v", out.Messages[2].Content)
+	}
+}
+
+func TestSanitizeToolPairsDemotesDuplicateToolResult(t *testing.T) {
+	messages := []AnthropicMessage{
+		{
+			Role: "assistant",
+			Content: []AnthropicContentBlock{
+				{Type: "tool_use", ID: "call_1", Name: "lookup", Input: map[string]any{"q": "a"}},
+			},
+		},
+		{
+			Role: "user",
+			Content: []AnthropicContentBlock{
+				{Type: "tool_result", ToolUseID: "call_1", Content: "first result"},
+				{Type: "tool_result", ToolUseID: "call_1", Content: "duplicate result"},
+			},
+		},
+	}
+
+	out := sanitizeToolPairs(messages)
+	if len(out) != 2 {
+		t.Fatalf("expected 2 messages, got %d", len(out))
+	}
+	userBlocks := out[1].Content
+	if len(userBlocks) != 2 {
+		t.Fatalf("expected 2 content blocks in user message, got %d: %+v", len(userBlocks), userBlocks)
+	}
+	if userBlocks[0].Type != "tool_result" || userBlocks[0].ToolUseID != "call_1" || userBlocks[0].Content != "first result" {
+		t.Fatalf("first tool_result must be kept verbatim, got %+v", userBlocks[0])
+	}
+	if userBlocks[1].Type != "text" || !strings.HasPrefix(userBlocks[1].Text, "[Earlier tool result]\n") || !strings.Contains(userBlocks[1].Text, "duplicate result") {
+		t.Fatalf("duplicate tool_result must be demoted to [Earlier tool result] text, got %+v", userBlocks[1])
 	}
 }

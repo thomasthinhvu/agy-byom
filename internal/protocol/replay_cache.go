@@ -10,9 +10,10 @@ import (
 )
 
 const (
-	defaultReplayEntries = 4096
-	defaultReplayBytes   = 32 << 20
-	defaultReplayTTL     = 24 * time.Hour
+	defaultReplayEntries    = 4096
+	defaultReplayBytes      = 32 << 20
+	defaultReplayTTL        = 24 * time.Hour
+	maxOpenAIReasoningBytes = 1 << 20
 )
 
 type replayEntry struct {
@@ -139,6 +140,70 @@ func (c *ReplayCache) lookupResponses(callID, name string, args map[string]any) 
 	}
 	return &v, true
 }
+
+// openAIReasoningKeys binds plaintext reasoning to both a conversation and target.
+// Store both keys so a client that drops the original tool-call ID can still replay.
+func openAIReasoningKeys(sessionScope, targetRef, callID, name string, args map[string]any) (string, string) {
+	if strings.TrimSpace(sessionScope) == "" || strings.TrimSpace(targetRef) == "" {
+		return "", ""
+	}
+	namespace := sha256.Sum256([]byte(sessionScope + "\x00" + targetRef))
+	prefix := fmt.Sprintf("openai:reasoning:%x:", namespace)
+	var idKey, argsKey string
+	if callID = strings.TrimSpace(callID); callID != "" {
+		idKey = prefix + "id:" + callID
+	}
+	if strings.TrimSpace(name) != "" {
+		if b, err := json.Marshal(args); err == nil {
+			h := sha256.Sum256(append([]byte(name+"\x00"), b...))
+			argsKey = fmt.Sprintf("%sargs:%x", prefix, h)
+		}
+	}
+	return idKey, argsKey
+}
+
+func (c *ReplayCache) storeOpenAIReasoning(sessionScope, targetRef, callID, name string, args map[string]any, reasoning string) {
+	if reasoning == "" || len(reasoning) > maxOpenAIReasoningBytes {
+		return
+	}
+	idKey, argsKey := openAIReasoningKeys(sessionScope, targetRef, callID, name, args)
+	if idKey != "" {
+		c.put(idKey, []byte(reasoning))
+	}
+	if argsKey != "" {
+		c.put(argsKey, []byte(reasoning))
+	}
+}
+
+func (c *ReplayCache) lookupOpenAIReasoning(sessionScope, targetRef, callID, name string, args map[string]any) string {
+	idKey, argsKey := openAIReasoningKeys(sessionScope, targetRef, callID, name, args)
+	if idKey != "" {
+		if reasoning := c.get(idKey); len(reasoning) > 0 {
+			return string(reasoning)
+		}
+	}
+	if argsKey != "" {
+		return string(c.get(argsKey))
+	}
+	return ""
+}
+
+// Remember that this provider/model emitted Google's Chat extension. This
+// also identifies deployments whose configured names do not mention Gemini.
+func (c *ReplayCache) markGoogleChatSignatures(targetRef, endpoint string) {
+	if targetRef != "" && endpoint != "" {
+		c.put(googleChatSignatureKey(targetRef, endpoint), []byte{1})
+	}
+}
+
+func (c *ReplayCache) hasGoogleChatSignatures(targetRef, endpoint string) bool {
+	return targetRef != "" && endpoint != "" && len(c.get(googleChatSignatureKey(targetRef, endpoint))) != 0
+}
+
+func googleChatSignatureKey(targetRef, endpoint string) string {
+	return "openai:google-signatures:" + endpoint + "\x00" + targetRef
+}
+
 func (c *ReplayCache) storeThinking(text, sig string) {
 	if text == "" || sig == "" {
 		return
