@@ -203,7 +203,7 @@ func (s *Server) handleGeminiProxy(w http.ResponseWriter, r *http.Request) {
 		var attempt upstreamAttempt
 		if callErr == nil {
 			effKeys := target.Provider.EffectiveKeys()
-			useKeyPool := s.keyPool != nil && target.Provider.API != "kiro" && target.Provider.AuthType != "none" && target.Provider.AuthType != "chatgpt-oauth" && len(effKeys) > 0
+			useKeyPool := s.keyPool != nil && target.Provider.API != "kiro" && target.Provider.AuthType != "none" && target.Provider.AuthType != "chatgpt-oauth" && len(effKeys) > 1
 			if !useKeyPool {
 				switch target.Provider.API {
 				case "openai-compatible":
