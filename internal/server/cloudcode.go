@@ -239,6 +239,12 @@ func (c *cloudCodeClient) isTestOverride(base string) bool {
 	if c.aiCodeOverride != "" && strings.TrimRight(c.aiCodeOverride, "/") == b {
 		return true
 	}
+	if c.dailyURL != "" && c.dailyURL != cloudCodeDailyUpstream && strings.TrimRight(c.dailyURL, "/") == b {
+		return true
+	}
+	if c.prodURL != "" && c.prodURL != cloudCodeProdUpstream && strings.TrimRight(c.prodURL, "/") == b {
+		return true
+	}
 	return false
 }
 
